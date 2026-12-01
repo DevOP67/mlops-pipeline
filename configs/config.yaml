@@ -1,10 +1,137 @@
+# ==========================================================================
+# Iris Intelligence -- reference configuration.
+#
+# This file is the only thing you should need to edit to run your own
+# project. Iris is the shipped example, not the subject.
+# See configs/examples/ for a CSV project and a different estimator.
+# ==========================================================================
+version: 2
+
+project:
+  name: iris-intelligence
+
 experiment:
   name: Iris_Classification
+  tracking_uri: ${MLFLOW_TRACKING_URI:-file:./mlruns}
 
+# --------------------------------------------------------------------------
+# DATA -- swap this block to point at your own data. Nothing else changes.
+# --------------------------------------------------------------------------
+data:
+  source:
+    type: sklearn                 # sklearn | csv | parquet
+    dataset: iris                 # type=sklearn: iris|wine|breast_cancer|digits
+    # type=csv/parquet:
+    # path: data/raw/train.csv
+    # options: {sep: ","}
+
+  target: target
+  features: null                  # null = every non-target, non-dropped column
+  drop_columns: []
+
+  # Canonical, API-friendly feature names. These become the JSON field names on
+  # POST /predict, so they are chosen deliberately rather than inherited.
+  # load_iris() ships "sepal length (cm)"; without this map the public API
+  # contract would change and every existing client would break.
+  rename_columns:
+    "sepal length (cm)": sepal_length
+    "sepal width (cm)": sepal_width
+    "petal length (cm)": petal_length
+    "petal width (cm)": petal_width
+
+  class_labels: null              # null = sklearn target_names, else sorted unique
+  dropna: false
+
+  split:
+    test_size: 0.2
+    random_state: 42
+    stratify: true
+    shuffle: true
+
+# --------------------------------------------------------------------------
+# MODEL -- an ordered sklearn Pipeline. Any allowlisted estimator works.
+# --------------------------------------------------------------------------
 model:
-  n_estimators: 100
-  max_depth: 5
-  random_state: 42
+  registered_name: IrisClassifier
+  task: classification            # classification | regression
+  steps:
+    - name: scaler
+      class: sklearn.preprocessing.StandardScaler
+      params: {}
+    - name: classifier
+      class: sklearn.ensemble.RandomForestClassifier
+      params:
+        n_estimators: 100
+        max_depth: 5
+        random_state: 42
 
-training:
-  test_size: 0.2
+# --------------------------------------------------------------------------
+# EVALUATION -- every recorded run so far scored accuracy 1.0, which carries
+# no signal. Multiple metrics make the numbers mean something.
+# --------------------------------------------------------------------------
+evaluation:
+  primary_metric: f1_macro
+  metrics:
+    - accuracy
+    - precision_macro
+    - recall_macro
+    - f1_macro
+    - roc_auc_ovr                 # auto-skipped if the estimator has no predict_proba
+  confusion_matrix: true
+  per_class_report: true
+
+# --------------------------------------------------------------------------
+# REGISTRY -- aliases, not stages (stages are removed in MLflow 3).
+# --------------------------------------------------------------------------
+registry:
+  enabled: true
+  staging_alias: staging
+  production_alias: production
+  auto_promote:
+    enabled: true
+    to_alias: staging
+    gate:
+      metric: f1_macro
+      min_value: 0.85
+      must_beat_alias: production
+      tolerance: 0.0
+
+artifacts:
+  root: artifacts
+  model_path: artifacts/models/model.pkl
+  metadata_path: artifacts/models/metadata.json
+  metrics_path: artifacts/metrics.json
+
+# --------------------------------------------------------------------------
+# SERVING -- drives the auto-generated request/response schema.
+# --------------------------------------------------------------------------
+serving:
+  input:
+    bounds_from: train            # train | none
+    bounds_slack: 0.5             # widen observed [min,max] by 50% of the range
+    reject_out_of_bounds: true    # outside widened bounds -> 422
+    flag_out_of_distribution: true  # outside raw train range -> 200 + warning
+    accept_slug_aliases: true
+    max_batch_size: 500
+  output:
+    include_probabilities: true
+    probability_precision: 6
+
+# --------------------------------------------------------------------------
+# SECURITY -- gate for dotted-path estimator imports.
+# retrain.yml can set model params from workflow inputs, so config values are
+# semi-untrusted. The prefix check runs BEFORE import, because importing a
+# module executes its top-level code.
+# --------------------------------------------------------------------------
+security:
+  allowed_module_prefixes:
+    - "sklearn."
+    - "xgboost."
+    - "lightgbm."
+    - "catboost."
+    - "imblearn."
+    - "src."
+
+logging:
+  level: INFO
+  format: text                    # text | json

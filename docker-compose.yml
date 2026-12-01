@@ -1,0 +1,85 @@
+# ===========================================================================
+# Local development stack for Iris Intelligence.
+#
+#   docker compose up api                 -> API only. Works standalone: the
+#                                            model is baked into the image, so
+#                                            there is NO runtime coupling to
+#                                            the tracking server. `api` has no
+#                                            depends_on for exactly that reason.
+#   docker compose up mlflow              -> tracking UI on :5000
+#   docker compose --profile train up trainer
+#                                         -> retrain against the live tracking
+#                                            server. Behind a profile so a
+#                                            plain `up` never retrains.
+# ===========================================================================
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    image: iris-intelligence:local
+    container_name: iris-api
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+      MODEL_PATH: /app/artifacts/models/model.pkl
+      PYTHONPATH: /app
+    # Healthcheck is inherited from the image's HEALTHCHECK (urllib -> /health).
+    restart: unless-stopped
+
+  mlflow:
+    # Tag verified to exist on ghcr.io (linux/amd64 + linux/arm64) and pinned
+    # to the same MLflow version as requirements/train.txt.
+    image: ghcr.io/mlflow/mlflow:v2.19.0
+    container_name: iris-mlflow
+    working_dir: /mlflow
+    command: >
+      mlflow server
+      --host 0.0.0.0
+      --port 5000
+      --backend-store-uri sqlite:////mlflow/mlflow.db
+      --serve-artifacts
+      --artifacts-destination /mlflow/mlartifacts
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow-data:/mlflow
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import sys,urllib.request;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/health',timeout=4).status==200 else 1)
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+    restart: unless-stopped
+
+  trainer:
+    profiles: ["train"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: trainer
+    image: iris-intelligence-trainer:local
+    container_name: iris-trainer
+    environment:
+      # Overrides the file-backed store baked into the trainer stage.
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      PYTHONPATH: /app
+    volumes:
+      # Retrained model lands on the host so you can inspect it. It is never
+      # read back into a build: .dockerignore excludes artifacts/.
+      - ./artifacts:/app/artifacts
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    command: ["python", "-m", "src.pipeline.train_pipeline"]
+    restart: "no"
+
+volumes:
+  mlflow-data:

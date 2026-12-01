@@ -82,13 +82,27 @@ class TestConfig:
 
     def test_config_has_model(self, config):
         assert "model" in config
-        assert "n_estimators" in config["model"]
-        assert "max_depth" in config["model"]
+        assert config["model"]["registered_name"]
+        assert config["model"]["task"] in ("classification", "regression")
+        # Hyperparameters now live on the named step rather than at model.*
+        classifier = next(s for s in config["model"]["steps"] if s["name"] == "classifier")
+        assert "n_estimators" in classifier["params"]
+        assert "max_depth" in classifier["params"]
 
-    def test_config_has_training(self, config):
-        assert "training" in config
-        assert "test_size" in config["training"]
-        assert 0 < config["training"]["test_size"] < 1
+    def test_config_has_split(self, config):
+        split = config["data"]["split"]
+        assert 0 < split["test_size"] < 1
+
+    def test_shipped_config_preserves_the_public_api_contract(self, config):
+        """data.rename_columns is load-bearing: load_iris() ships
+        'sepal length (cm)', and these are the field names POST /predict
+        exposes. Without the map, every existing client breaks."""
+        assert list(config["data"]["rename_columns"].values()) == [
+            "sepal_length",
+            "sepal_width",
+            "petal_length",
+            "petal_width",
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -113,8 +127,8 @@ class TestPreprocessor:
 
     def test_no_nan_in_features(self, preprocessed_data):
         X_train, X_test, _, _ = preprocessed_data
-        assert not np.isnan(X_train).any(), "NaN values found in X_train"
-        assert not np.isnan(X_test).any(), "NaN values found in X_test"
+        assert not X_train.isna().to_numpy().any(), "NaN values found in X_train"
+        assert not X_test.isna().to_numpy().any(), "NaN values found in X_test"
 
     def test_labels_are_integer(self, preprocessed_data):
         _, _, y_train, y_test = preprocessed_data
@@ -123,7 +137,7 @@ class TestPreprocessor:
     def test_correct_split_ratio(self, config, preprocessed_data):
         X_train, X_test, _, _ = preprocessed_data
         total = len(X_train) + len(X_test)
-        expected_test = config["training"]["test_size"]
+        expected_test = config["data"]["split"]["test_size"]
         actual_test = len(X_test) / total
         assert abs(actual_test - expected_test) < 0.05
 

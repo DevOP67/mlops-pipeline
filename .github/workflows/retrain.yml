@@ -1,42 +1,49 @@
-name: 🔄 Re-train & Promote Model
+name: Retrain
 
+# Cadence: monthly, not weekly.
+# The training set is a static 150-row sklearn built-in dataset. Retraining it
+# every Sunday produces an identical model and a green checkmark that means
+# nothing. Monthly (plus on-demand) is honest; drift here comes from code and
+# dependency changes, not from new data.
 on:
-  # Scheduled: retrain every Sunday at midnight UTC
   schedule:
-    - cron: "0 0 * * 0"
-
-  # Manual trigger with custom parameters
+    - cron: "0 3 1 * *"
   workflow_dispatch:
     inputs:
       n_estimators:
-        description: "Number of estimators for RandomForest"
+        description: "RandomForest n_estimators (blank = use configs/config.yaml)"
         required: false
-        default: "100"
+        default: ""
       max_depth:
-        description: "Max depth for RandomForest"
+        description: "RandomForest max_depth (blank = use configs/config.yaml)"
         required: false
-        default: "5"
-      promote_to_production:
-        description: "Promote new model to production?"
-        required: true
-        default: false
-        type: boolean
+        default: ""
+      min_metric:
+        description: "Minimum primary metric required to open a promotion PR"
+        required: false
+        default: "0.90"
+
+concurrency:
+  group: retrain-${{ github.ref }}
+  # Never cancel a training run midway; queue instead.
+  cancel-in-progress: false
 
 env:
-  PYTHON_VERSION: "3.10"
+  PYTHON_VERSION: "3.11"
   PYTHONPATH: .
+  MLFLOW_TRACKING_URI: file:./mlruns
+  METRICS_PATH: artifacts/metrics.json
 
 jobs:
   retrain:
-    name: 🤖 Retrain ML Model
+    name: Retrain, gate and open promotion PR
     runs-on: ubuntu-latest
-
-    outputs:
-      model_accuracy: ${{ steps.evaluate.outputs.accuracy }}
-      run_id: ${{ steps.train.outputs.run_id }}
+    permissions:
+      contents: write
+      pull-requests: write
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Set up Python ${{ env.PYTHON_VERSION }}
@@ -44,111 +51,112 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements/*.txt
 
-      - name: Install dependencies
+      - name: Install package with train extras
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -e ".[train]"
 
-      - name: Override hyperparameters (if provided)
-        if: github.event_name == 'workflow_dispatch'
+      # Hyperparameters are passed as CLI flags. The previous version rewrote
+      # configs/config.yaml in a heredoc on the runner and then threw the runner
+      # away, so the override never reached the repository -- and the training
+      # run that "used" it was the only thing that ever saw it.
+      - name: Run training pipeline
+        id: train
         run: |
-          python - <<'EOF'
-          import yaml, os
-
-          with open("configs/config.yaml", "r") as f:
-              config = yaml.safe_load(f)
-
-          n_est = os.environ.get("N_ESTIMATORS", "100")
-          max_d = os.environ.get("MAX_DEPTH", "5")
-
-          config["model"]["n_estimators"] = int(n_est)
-          config["model"]["max_depth"] = int(max_d)
-
-          with open("configs/config.yaml", "w") as f:
-              yaml.dump(config, f)
-
-          print(f"✅ Config updated: n_estimators={n_est}, max_depth={max_d}")
-          EOF
+          set -euo pipefail
+          args=()
+          if [ -n "${N_ESTIMATORS}" ]; then
+            args+=(--n-estimators "${N_ESTIMATORS}")
+          fi
+          if [ -n "${MAX_DEPTH}" ]; then
+            args+=(--max-depth "${MAX_DEPTH}")
+          fi
+          echo "Training with overrides: ${args[*]:-<none, using configs/config.yaml>}"
+          python -m src.pipeline.train_pipeline "${args[@]}"
         env:
           N_ESTIMATORS: ${{ github.event.inputs.n_estimators }}
           MAX_DEPTH: ${{ github.event.inputs.max_depth }}
 
-      - name: Run training pipeline
-        id: train
+      # A gate that actually gates. The old one echoed a message in BOTH
+      # branches of its `if`, so the "failure" path exited 0 and promotion
+      # continued regardless of accuracy.
+      - name: Metric gate
+        id: gate
         run: |
-          python -m src.pipeline.train_pipeline
-          echo "run_id=$(date +%Y%m%d%H%M%S)" >> $GITHUB_OUTPUT
+          python scripts/check_metrics.py \
+            --metrics "${METRICS_PATH}" \
+            --min "${MIN_METRIC}"
         env:
-          MLFLOW_TRACKING_URI: file:./mlruns
+          MIN_METRIC: ${{ github.event.inputs.min_metric || '0.90' }}
 
-      - name: Extract model accuracy
-        id: evaluate
-        run: |
-          python - <<'EOF'
-          import glob, json, os
-
-          # Find the latest MLflow metric file
-          metric_files = glob.glob("mlruns/**/metrics/accuracy", recursive=True) + \
-                         glob.glob("mlruns/**/metrics/test_accuracy", recursive=True)
-
-          if metric_files:
-              latest = max(metric_files, key=os.path.getmtime)
-              with open(latest) as f:
-                  line = f.readline().strip()
-                  # MLflow format: "timestamp value step"
-                  accuracy = line.split()[1] if len(line.split()) >= 2 else line
-              print(f"✅ Model Accuracy: {accuracy}")
-              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
-                  print(f"accuracy={accuracy}", file=fh)
-          else:
-              print("⚠️  No accuracy metric file found.")
-              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
-                  print("accuracy=unknown", file=fh)
-          EOF
-
-      - name: Upload retrained model artifacts
+      - name: Upload model artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: retrained-model-${{ steps.train.outputs.run_id }}
+          name: retrained-model-${{ github.run_id }}
           path: |
-            mlruns/
             artifacts/
+            mlruns/
             configs/config.yaml
+          if-no-files-found: warn
           retention-days: 30
 
-  promote:
-    name: 🏆 Promote Model to Production
-    runs-on: ubuntu-latest
-    needs: retrain
-    if: >
-      github.event.inputs.promote_to_production == 'true' ||
-      github.event_name == 'schedule'
-
-    steps:
-      - name: Accuracy gate check
+      # artifacts/ is gitignored, so force-stage the metrics file before handing
+      # over to create-pull-request (which will not pick up ignored paths).
+      - name: Stage promotion changes
         run: |
-          ACCURACY="${{ needs.retrain.outputs.model_accuracy }}"
-          echo "📊 Model accuracy: ${ACCURACY}"
+          set -euo pipefail
+          git add --force "${METRICS_PATH}" configs/config.yaml
+          git --no-pager diff --cached --stat
 
-          # Only auto-promote if accuracy is above threshold
-          if python3 -c "exit(0 if float('${ACCURACY}') >= 0.85 else 1)" 2>/dev/null; then
-            echo "✅ Accuracy threshold passed — promoting model."
-          else
-            echo "⚠️  Accuracy below 0.85 — skipping auto-promotion."
-          fi
-
-      - name: Trigger CD pipeline
-        uses: actions/github-script@v7
+      # Promotion is a pull request, reviewed by a human, not a fire-and-forget
+      # workflow dispatch at a workflow ('cd.yml') that no longer exists.
+      # Merging the PR to main is what runs CI -> docker -> deploy.
+      - name: Open promotion pull request
+        id: pr
+        uses: peter-evans/create-pull-request@v7
         with:
-          script: |
-            await github.rest.actions.createWorkflowDispatch({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              workflow_id: 'cd.yml',
-              ref: 'main',
-              inputs: {
-                environment: 'production'
-              }
-            });
-            console.log('✅ CD pipeline triggered successfully!');
+          token: ${{ secrets.GITHUB_TOKEN }}
+          branch: automated/retrain-${{ github.run_id }}
+          delete-branch: true
+          commit-message: "chore(model): retrain -- ${{ steps.gate.outputs.primary_metric }}=${{ steps.gate.outputs.primary_value }}"
+          title: "Model promotion: ${{ steps.gate.outputs.primary_metric }} = ${{ steps.gate.outputs.primary_value }}"
+          labels: |
+            model-promotion
+            automated
+          body: |
+            Automated retraining run [#${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+
+            | | |
+            |---|---|
+            | Trigger | `${{ github.event_name }}` |
+            | Base commit | `${{ github.sha }}` |
+            | Primary metric | `${{ steps.gate.outputs.primary_metric }}` = **${{ steps.gate.outputs.primary_value }}** |
+            | Threshold | `${{ github.event.inputs.min_metric || '0.90' }}` |
+            | n_estimators | `${{ github.event.inputs.n_estimators || 'from configs/config.yaml' }}` |
+            | max_depth | `${{ github.event.inputs.max_depth || 'from configs/config.yaml' }}` |
+
+            The metric gate (`scripts/check_metrics.py`) passed, otherwise this PR
+            would not exist.
+
+            **Merging this PR is the promotion.** It runs CI (lint, tests,
+            container smoke test) and, on green, publishes the image and deploys.
+
+      - name: Summarise
+        if: always()
+        run: |
+          {
+            echo "### Retrain run"
+            echo
+            if [ -n "${PR_URL}" ]; then
+              echo "Promotion PR: ${PR_URL}"
+            else
+              echo "No promotion PR was opened (gate failed, or nothing changed)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          PR_URL: ${{ steps.pr.outputs.pull-request-url }}

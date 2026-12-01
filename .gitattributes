@@ -1,0 +1,26 @@
+# Normalize all text files to LF in the repository.
+# Without this, this Windows checkout commits CRLF into shell scripts and
+# container entrypoints, which then fail inside Linux images with errors like
+#   /bin/sh: 1: set: Illegal option -\r
+* text=auto eol=lf
+
+# Files that MUST be LF (executed by /bin/sh inside Linux containers / CI)
+*.sh           text eol=lf
+Dockerfile     text eol=lf
+Dockerfile.*   text eol=lf
+*.yml          text eol=lf
+*.yaml         text eol=lf
+
+# Files that MUST stay CRLF (executed by Windows shells)
+*.bat          text eol=crlf
+*.cmd          text eol=crlf
+*.ps1          text eol=crlf
+
+# Never touch binary payloads
+*.pkl          binary
+*.db           binary
+*.joblib       binary
+*.npy          binary
+*.png          binary
+*.jpg          binary
+*.ico          binary

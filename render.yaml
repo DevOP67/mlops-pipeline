@@ -1,13 +1,25 @@
+# Render blueprint.
+#
+# Previously this used `env: python` with `buildCommand: ./deploy/render_build.sh`.
+# That could never work: every deploy/*.sh is committed mode 100644 (not
+# executable) with CRLF line endings, so Render failed with either
+# "Permission denied" or "set: Illegal option -\r". The whole shell build path
+# is gone -- the image is built from ./Dockerfile instead, which trains the
+# model in a build stage and bakes the artifact in.
 services:
   - type: web
     name: mlops-pipeline
-    env: python
-    buildCommand: "./deploy/render_build.sh"
-    startCommand: "uvicorn backend.app:app --host 0.0.0.0 --port $PORT"
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /health
     envVars:
+      # PORT is injected by Render and honoured by the image CMD -- do not set it here.
       - key: PYTHONPATH
-        value: .
-      - key: MLFLOW_TRACKING_URI
-        value: file:./mlruns
+        value: /app
       - key: MODEL_PATH
-        value: artifacts/models/model.pkl
+        value: /app/artifacts/models/model.pkl
+      # No MLFLOW_TRACKING_URI: mlflow is a training-only dependency and is not
+      # installed in the runtime image. The model is baked in at build time.

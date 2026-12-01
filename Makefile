@@ -6,11 +6,17 @@
 
 .PHONY: help setup train serve test lint format clean logs status
 
-PYTHON   := venv/Scripts/python   # Windows path; Linux: venv/bin/python
-PIP      := venv/Scripts/pip
-UVICORN  := venv/Scripts/uvicorn
-MLFLOW   := venv/Scripts/mlflow
-PYTEST   := venv/Scripts/pytest
+# Cross-platform venv layout: Windows puts binaries in Scripts/, POSIX in bin/.
+ifeq ($(OS),Windows_NT)
+  VENV_BIN := venv/Scripts
+else
+  VENV_BIN := venv/bin
+endif
+PYTHON   := $(VENV_BIN)/python
+PIP      := $(VENV_BIN)/pip
+UVICORN  := $(VENV_BIN)/uvicorn
+MLFLOW   := $(VENV_BIN)/mlflow
+PYTEST   := $(VENV_BIN)/pytest
 PYTHONPATH := .
 
 help:  ## 📋 Show this help message
@@ -22,8 +28,7 @@ help:  ## 📋 Show this help message
 setup: ## 🐍 Create virtualenv and install all dependencies
 	python -m venv venv
 	$(PIP) install --upgrade pip
-	$(PIP) install -r requirements.txt
-	$(PIP) install pytest pytest-cov httpx flake8 black isort
+	$(PIP) install -e ".[train,dev]"
 	@echo "✅ Environment ready. Run 'make serve' to start the API."
 
 # ── Pipeline ──────────────────────────────────────────────────────────────────
@@ -93,3 +98,29 @@ clean: ## 🧹 Remove pycache, coverage files, and temp artifacts
 status: ## 📡 Check if API and MLflow are running (Linux/Mac only)
 	@curl -sf http://127.0.0.1:8000/ && echo "✅ API is UP" || echo "❌ API is DOWN"
 	@curl -sf http://127.0.0.1:5000/ && echo "✅ MLflow is UP" || echo "❌ MLflow is DOWN"
+
+# ── Docker ────────────────────────────────────────────────────────────────────
+
+docker-build: ## 🐳 Build the container image
+	docker build -t mlops-pipeline:local .
+
+docker-run: ## 🐳 Run the image locally on :8000
+	docker run --rm -p 8000:8000 mlops-pipeline:local
+
+up: ## 🐳 Start the API (+ MLflow UI on :5000) via compose
+	docker compose up --build
+
+down: ## 🐳 Stop the compose stack
+	docker compose down
+
+train-docker: ## 🐳 Run a training job against the compose MLflow server
+	docker compose --profile train up trainer
+
+smoke: ## 🔬 Hit every endpoint against a running API on :8000
+	@curl -fsS localhost:8000/health && echo "" && \
+	 curl -fsS localhost:8000/ready && echo "" && \
+	 curl -fsS -X POST localhost:8000/predict -H 'Content-Type: application/json' \
+	   -d '{"sepal_length":5.1,"sepal_width":3.5,"petal_length":1.4,"petal_width":0.2}' && echo ""
+
+promote-status: ## 🏷️  Show registered versions and their aliases
+	PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m src.pipeline.promote --status
