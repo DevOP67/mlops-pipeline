@@ -1,13 +1,45 @@
+# Render blueprint -- two image-backed web services.
+#
+# Render does NOT build from source here. CI builds both images, smoke-tests
+# them, pushes them to GHCR, then calls each service's deploy hook with
+# `imgURL=ghcr.io/...:sha-<commit>`, so what goes live is byte-for-byte the
+# image that passed the smoke test. `autoDeploy: false` keeps Render from
+# deploying anything CI has not tested.
+#
+# Prerequisite: both GHCR packages must be public (GitHub -> Packages ->
+# package settings -> visibility), or add a registry credential in Render and
+# reference it with `creds`. See docs/deployment.md.
 services:
   - type: web
-    name: mlops-pipeline
-    env: python
-    buildCommand: "./deploy/render_build.sh"
-    startCommand: "uvicorn backend.app:app --host 0.0.0.0 --port $PORT"
+    name: ids-api
+    runtime: image
+    image:
+      url: ghcr.io/devop67/mlops-pipeline:latest
+    plan: free
+    autoDeploy: false
+    healthCheckPath: /health
     envVars:
-      - key: PYTHONPATH
-        value: .
-      - key: MLFLOW_TRACKING_URI
-        value: file:./mlruns
-      - key: MODEL_PATH
-        value: artifacts/models/model.pkl
+      # PORT is injected by Render and honoured by the image CMD -- do not set it.
+      # MODEL_PATH, PYTHONPATH, LOG_FORMAT and SERVICE_VERSION are baked into
+      # the image. No MLFLOW_TRACKING_URI: the model is baked in at build time.
+      - key: PREDICTION_LOG_PATH
+        # Ephemeral on the free plan (lost on restart/redeploy). Download it
+        # before a redeploy if you want to run drift on it.
+        value: /tmp/predictions.jsonl
+
+  - type: web
+    name: ids-dashboard
+    runtime: image
+    image:
+      url: ghcr.io/devop67/mlops-pipeline-dashboard:latest
+    plan: free
+    autoDeploy: false
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: API_URL
+        # Set to the ids-api public URL after its first deploy, e.g.
+        # https://ids-api-xxxx.onrender.com
+        sync: false
+      - key: MLFLOW_UI_URL
+        # Optional: only if you run an MLflow server somewhere reachable.
+        sync: false

@@ -1,0 +1,28 @@
+# Proof the abstraction holds: a different dataset AND a different estimator,
+# with zero Python edited. Only `data` and `model` differ from the default.
+version: 2
+project: {name: churn-model}
+experiment: {name: Churn_Prediction}
+
+data:
+  source:
+    type: csv
+    path: data/raw/churn.csv
+    options: {sep: ","}
+  target: churned
+  drop_columns: [customer_id, signup_date]
+  rename_columns: {}
+  split: {test_size: 0.25, random_state: 7, stratify: true}
+
+model:
+  registered_name: ChurnClassifier
+  task: classification
+  steps:
+    - {name: scaler, class: sklearn.preprocessing.StandardScaler, params: {}}
+    - name: classifier
+      class: sklearn.linear_model.LogisticRegression
+      params: {C: 1.0, max_iter: 1000, random_state: 7}
+
+evaluation:
+  primary_metric: f1_macro
+  metrics: [accuracy, precision_macro, recall_macro, f1_macro]

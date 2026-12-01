@@ -1,5 +1,51 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlops-pipeline"
+version = "0.3.0"
+description = "Config-driven MLOps pipeline serving a CIC-IDS2017 network intrusion detector: train, track, explain, monitor, containerize."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dynamic = ["dependencies", "optional-dependencies"]
+
+[project.scripts]
+mlops-train = "src.pipeline.train_pipeline:main"
+mlops-promote = "src.pipeline.promote:main"
+mlops-drift = "src.pipeline.drift:main"
+# Kept as aliases for one release so existing muscle memory and scripts work.
+iris-train = "src.pipeline.train_pipeline:main"
+iris-promote = "src.pipeline.promote:main"
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements/base.txt"] }
+
+[tool.setuptools.dynamic.optional-dependencies]
+train = { file = ["requirements/train.txt"] }
+dev = { file = ["requirements/dev.txt"] }
+monitor = { file = ["requirements/monitor.txt"] }
+dashboard = { file = ["requirements/dashboard.txt"] }
+
+[tool.setuptools]
+packages = [
+    "backend",
+    "backend.routes",
+    "backend.services",
+    "src",
+    "src.components",
+    "src.monitoring",
+    "src.pipeline",
+    "src.utils",
+]
+
 [tool.pytest.ini_options]
 minversion = "7.0"
+# NOTE: this replaces the deleted pytest.ini. Without `pythonpath`, `import src`
+# and `import backend` break -- pytest-env's PYTHONPATH is set after the
+# interpreter starts and does NOT affect sys.path.
+pythonpath = ["."]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
@@ -9,10 +55,6 @@ addopts = [
     "--tb=short",
     "--strict-markers",
     "--no-header",
-]
-env = [
-    "MLFLOW_TRACKING_URI=file:./mlruns",
-    "PYTHONPATH=.",
 ]
 markers = [
     "slow: marks tests that take >5s (deselect with -m 'not slow')",
@@ -31,7 +73,7 @@ fail_under = 60
 
 [tool.black]
 line-length = 120
-target-version = ["py310"]
+target-version = ["py311"]
 exclude = '''
 /(
     venv

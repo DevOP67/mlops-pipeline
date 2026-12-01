@@ -1,0 +1,4 @@
+[flake8]
+max-line-length = 120
+extend-exclude = venv,.venv,__pycache__,.git,build,dist,*.egg-info
+extend-ignore = E203,W503

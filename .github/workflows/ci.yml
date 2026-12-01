@@ -1,64 +1,482 @@
-name: CI/CD Pipeline
+# Plain-ASCII name on purpose.
+# The previous CD workflow keyed its `workflow_run` trigger off an emoji-laden
+# workflow name that never existed, so it never fired once. Keep this name
+# boring, stable and greppable.
+name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+# One CI run per ref. Superseded runs are pointless, so cancel them.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.11"
+  REGISTRY: ghcr.io
+  # Port the containers are expected to serve on inside the smoke tests.
+  APP_PORT: "8000"
+  DASHBOARD_PORT: "8501"
 
 jobs:
-  test:
+  # ---------------------------------------------------------------------------
+  # Static quality gates. Fast, no model training, no network beyond pip.
+  # ---------------------------------------------------------------------------
+  quality:
+    name: Lint & format
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # ✅ DEBUG ROOT (you'll see actual structure)
-      - name: Debug root
-        run: |
-          pwd
-          ls -la
-
-      - name: Set up Python
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements/*.txt
 
-      - name: Cache dependencies
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
-
-      - name: Install dependencies
+      - name: Install dev dependencies
         run: |
-          pip install -r requirements.txt
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
 
-      - name: Lint
-        run: flake8 src backend tests --max-line-length=120
+      - name: flake8
+        run: flake8 src backend tests scripts dashboard --max-line-length=120
 
-      - name: Format check
-        run: |
-          black --check .
-          isort --check-only .
+      - name: black --check
+        run: black --check .
 
-      - name: Train pipeline
-        env:
-          PYTHONPATH: .
-          MLFLOW_TRACKING_URI: file:./mlruns
-        run: python -m src.pipeline.train_pipeline
+      - name: isort --check-only
+        run: isort --check-only .
 
-      - name: Run tests
-        env:
-          PYTHONPATH: .
-        run: pytest tests/
-
-  deploy:
-    needs: test
+  # ---------------------------------------------------------------------------
+  # Tests + coverage.
+  #
+  # There is deliberately NO "train pipeline" step here. tests/conftest.py is
+  # responsible for producing whatever model artifacts the API tests need. If a
+  # fresh clone cannot train on demand, that is a real bug and this job is the
+  # regression test for it -- papering over it with a pre-train step is what hid
+  # the problem last time.
+  #
+  # The coverage floor is not spelled out here either: it comes from
+  # [tool.coverage.report] fail_under in pyproject.toml, which coverage enforces
+  # automatically as soon as --cov is passed.
+  # ---------------------------------------------------------------------------
+  test:
+    name: Tests & coverage
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+
+    env:
+      PYTHONPATH: .
+      MLFLOW_TRACKING_URI: file:./mlruns
 
     steps:
-      - name: Deploy to Render
-        run: curl -X POST "${{ secrets.RENDER_DEPLOY_HOOK }}"
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements/*.txt
+
+      # monitor + dashboard: so the drift module and the Streamlit pages are
+      # tested here rather than skipped (their tests skip when the extra is absent).
+      - name: Install package with train + monitor + dashboard + dev extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[train,monitor,dashboard,dev]"
+
+      - name: Run pytest with coverage
+        run: |
+          pytest \
+            --cov=src \
+            --cov=backend \
+            --cov-report=term-missing \
+            --cov-report=xml
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          if-no-files-found: warn
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Build the images, prove they actually serve, then publish.
+  # A green "docker build" tells you almost nothing; the smoke test is the point.
+  # ---------------------------------------------------------------------------
+  docker:
+    name: Build, smoke test & publish images
+    needs: [quality, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      publish: ${{ steps.source.outputs.publish }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Until the first real model release is pinned in model.lock.json there is
+      # nothing to deploy. The image is still built and smoke-tested (from an
+      # in-build Iris model) so the container mechanics stay covered, but it is
+      # NOT published or deployed -- a placeholder model must never go live.
+      - name: Resolve model source
+        id: source
+        run: |
+          set -euo pipefail
+          url="$(jq -r '.url' model.lock.json)"
+          if [[ "${url}" == REPLACE* ]]; then
+            echo "::warning title=No model release pinned::model.lock.json is a placeholder. Building with an in-build Iris model for the smoke test only; publish and deploy are skipped. See docs/deployment.md."
+            {
+              echo "model_source=train"
+              echo "publish=false"
+              echo "pinned=false"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "Pinned release: $(jq -r '.tag' model.lock.json) ($(jq -r '.sha256' model.lock.json))"
+            {
+              echo "model_source=release"
+              echo "pinned=true"
+              echo "publish=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Derive API image tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,format=long
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Derive dashboard image tags and labels
+        id: meta_dash
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}-dashboard
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,format=long
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build API image (load into local daemon, do not push yet)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          build-args: |
+            MODEL_SOURCE=${{ steps.source.outputs.model_source }}
+            TRAIN_CONFIG=configs/examples/iris.yaml
+            SERVICE_VERSION=${{ github.sha }}
+          secrets: |
+            github_token=${{ secrets.GITHUB_TOKEN }}
+          tags: |
+            ${{ steps.meta.outputs.tags }}
+            local/mlops-pipeline:smoke
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Build dashboard image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: dashboard/Dockerfile
+          load: true
+          push: false
+          build-args: |
+            MODEL_SOURCE=${{ steps.source.outputs.model_source }}
+          secrets: |
+            github_token=${{ secrets.GITHUB_TOKEN }}
+          tags: |
+            ${{ steps.meta_dash.outputs.tags }}
+            local/mlops-dashboard:smoke
+          labels: ${{ steps.meta_dash.outputs.labels }}
+          cache-from: type=gha,scope=dashboard
+          cache-to: type=gha,mode=max,scope=dashboard
+
+      - name: Start containers
+        run: |
+          docker network create smoke
+          docker run -d --name mlops-smoke --network smoke \
+            -p ${{ env.APP_PORT }}:${{ env.APP_PORT }} \
+            -e PORT=${{ env.APP_PORT }} \
+            local/mlops-pipeline:smoke
+          docker run -d --name dashboard-smoke --network smoke \
+            -p ${{ env.DASHBOARD_PORT }}:${{ env.DASHBOARD_PORT }} \
+            -e PORT=${{ env.DASHBOARD_PORT }} \
+            -e API_URL=http://mlops-smoke:${{ env.APP_PORT }} \
+            local/mlops-dashboard:smoke
+
+      - name: Smoke test -- /health reports a loaded model
+        run: |
+          set -euo pipefail
+          base="http://127.0.0.1:${APP_PORT}"
+
+          echo "Polling ${base}/health ..."
+          for attempt in $(seq 1 60); do
+            if curl -fsS --max-time 5 "${base}/health" -o health.json; then
+              echo "Container answered after ${attempt} attempt(s):"
+              cat health.json; echo
+              break
+            fi
+            if [ "${attempt}" -eq 60 ]; then
+              echo "::error title=Smoke test failed::/health never became ready"
+              exit 1
+            fi
+            sleep 2
+          done
+
+          model_loaded="$(jq -r '.model_loaded' health.json)"
+          if [ "${model_loaded}" != "true" ]; then
+            echo "::error title=Smoke test failed::/health reported model_loaded=${model_loaded}"
+            exit 1
+          fi
+          echo "OK: model_loaded is true."
+        env:
+          APP_PORT: ${{ env.APP_PORT }}
+
+      # The payload is not hardcoded: it is a real held-out row the model shipped
+      # in its own metadata, so this step works for whichever model is baked in.
+      - name: Smoke test -- /predict on the model's own example row
+        run: |
+          set -euo pipefail
+          base="http://127.0.0.1:${APP_PORT}"
+
+          curl -fsS --max-time 10 "${base}/model" -o model.json
+          jq -e '.examples | length > 0' model.json > /dev/null \
+            || { echo "::error title=Smoke test failed::/model has no examples"; exit 1; }
+          jq '.examples[0].features' model.json > payload.json
+          echo "Example row labelled: $(jq -r '.examples[0].label' model.json)"
+
+          curl -fsS --max-time 15 -X POST "${base}/predict" \
+            -H 'Content-Type: application/json' --data @payload.json -o predict.json
+          cat predict.json; echo
+
+          if [ "$(jq 'has("prediction")' predict.json)" != "true" ]; then
+            echo "::error title=Smoke test failed::/predict response has no 'prediction' key"
+            exit 1
+          fi
+          if [ "$(jq -r '.prediction' predict.json)" = "null" ]; then
+            echo "::error title=Smoke test failed::/predict returned a null prediction"
+            exit 1
+          fi
+          echo "OK: /predict returned prediction=$(jq -r '.prediction' predict.json)."
+        env:
+          APP_PORT: ${{ env.APP_PORT }}
+
+      # The released IDS model must explain itself. The Iris placeholder is a
+      # RandomForest, for which 501 is the correct, honest answer.
+      - name: Smoke test -- /explain
+        run: |
+          set -euo pipefail
+          status="$(curl -sS --max-time 15 -o explain.json -w '%{http_code}' -X POST \
+            "http://127.0.0.1:${APP_PORT}/explain" -H 'Content-Type: application/json' --data @payload.json)"
+          cat explain.json; echo
+          if [ "${PINNED}" = "true" ]; then
+            [ "${status}" = "200" ] || { echo "::error title=Smoke test failed::/explain returned ${status}"; exit 1; }
+            jq -e '.explanation.top_features | length > 0' explain.json > /dev/null
+          else
+            [[ "${status}" =~ ^(200|501)$ ]] || { echo "::error title=Smoke test failed::/explain returned ${status}"; exit 1; }
+          fi
+          echo "OK: /explain returned HTTP ${status}."
+        env:
+          APP_PORT: ${{ env.APP_PORT }}
+          PINNED: ${{ steps.source.outputs.pinned }}
+
+      - name: Smoke test -- /metrics is served
+        run: |
+          set -euo pipefail
+          curl -fsS --max-time 10 "http://127.0.0.1:${APP_PORT}/metrics" | head -n 20
+          echo "OK: /metrics responded."
+        env:
+          APP_PORT: ${{ env.APP_PORT }}
+
+      - name: Smoke test -- dashboard is up and can reach the API
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 60); do
+            if curl -fsS --max-time 5 "http://127.0.0.1:${DASHBOARD_PORT}/_stcore/health"; then
+              echo; echo "Dashboard healthy after ${attempt} attempt(s)."; break
+            fi
+            [ "${attempt}" -eq 60 ] && { echo "::error title=Smoke test failed::dashboard never became healthy"; exit 1; }
+            sleep 2
+          done
+          docker exec dashboard-smoke python -m dashboard.client --check
+        env:
+          DASHBOARD_PORT: ${{ env.DASHBOARD_PORT }}
+
+      - name: Container logs (on failure)
+        if: failure()
+        run: |
+          docker logs mlops-smoke || true
+          docker logs dashboard-smoke || true
+
+      - name: Tear down containers
+        if: always()
+        run: |
+          docker rm -f mlops-smoke dashboard-smoke || true
+          docker network rm smoke || true
+
+      # Only publish images that passed the smoke test, only from main, and only
+      # when a real model release is pinned.
+      - name: Log in to GHCR
+        if: steps.source.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push API image to GHCR
+        if: steps.source.outputs.publish == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            MODEL_SOURCE=release
+            SERVICE_VERSION=${{ github.sha }}
+          secrets: |
+            github_token=${{ secrets.GITHUB_TOKEN }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Push dashboard image to GHCR
+        if: steps.source.outputs.publish == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: dashboard/Dockerfile
+          push: true
+          build-args: |
+            MODEL_SOURCE=release
+          secrets: |
+            github_token=${{ secrets.GITHUB_TOKEN }}
+          tags: ${{ steps.meta_dash.outputs.tags }}
+          labels: ${{ steps.meta_dash.outputs.labels }}
+          cache-from: type=gha,scope=dashboard
+          cache-to: type=gha,mode=max,scope=dashboard
+
+  # ---------------------------------------------------------------------------
+  # Deploy both Render services. Unchanged principles from the previous version:
+  #   1. `curl -fsS`, so 4xx/5xx from the hook fail the step.
+  #   2. A missing secret annotates and skips instead of silently "succeeding".
+  #   3. Triggering a deploy is not deploying: poll the public URLs until the
+  #      new revision answers healthy.
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to Render
+    needs: docker
+    if: needs.docker.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    env:
+      RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+      RENDER_DASHBOARD_DEPLOY_HOOK: ${{ secrets.RENDER_DASHBOARD_DEPLOY_HOOK }}
+      PUBLIC_URL: ${{ vars.PUBLIC_URL }}
+      DASHBOARD_URL: ${{ vars.DASHBOARD_URL }}
+
+    steps:
+      # Both services are image-backed: Render pulls the exact sha-tagged image
+      # this run smoke-tested, rather than rebuilding from source.
+      - name: Trigger Render deploys
+        id: trigger
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY,,}"
+          trigger() {
+            local name="$1" hook="$2" image="$3" out="$4"
+            if [ -z "${hook}" ]; then
+              echo "::warning title=Deploy skipped (${name})::Deploy hook secret for ${name} is empty or unset. Add it under Settings > Secrets and variables > Actions."
+              echo "${out}=false" >> "$GITHUB_OUTPUT"
+              return 0
+            fi
+            echo "Deploying ${image} to ${name} ..."
+            curl -fsS -X POST -G "${hook}" --data-urlencode "imgURL=${image}" \
+              -o /dev/null -w "Render responded HTTP %{http_code}\n"
+            echo "${out}=true" >> "$GITHUB_OUTPUT"
+          }
+          trigger api "${RENDER_DEPLOY_HOOK}" "ghcr.io/${repo}:sha-${GITHUB_SHA}" api
+          trigger dashboard "${RENDER_DASHBOARD_DEPLOY_HOOK}" "ghcr.io/${repo}-dashboard:sha-${GITHUB_SHA}" dashboard
+
+      - name: Verify the API deploy actually landed
+        if: steps.trigger.outputs.api == 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "${PUBLIC_URL}" ]; then
+            echo "::warning title=Deploy not verified::Repository variable PUBLIC_URL is not set, so the post-deploy health check was skipped. The deploy was triggered but NOT verified."
+            exit 0
+          fi
+
+          base="${PUBLIC_URL%/}"
+          echo "Polling ${base}/health for up to 10 minutes ..."
+          for attempt in $(seq 1 60); do
+            if curl -fsS --max-time 10 "${base}/health" -o health.json; then
+              cat health.json; echo
+              # `|| true`: a half-deployed revision can answer with non-JSON.
+              # That should retry, not blow up the step under `set -e`.
+              if [ "$(jq -r '.model_loaded' health.json 2>/dev/null || true)" = "true" ] \
+                 && [ "$(jq -r '.version' health.json 2>/dev/null || true)" = "${GITHUB_SHA}" ]; then
+                echo "Deploy verified live (version ${GITHUB_SHA}) after ${attempt} attempt(s)."
+                exit 0
+              fi
+              echo "Service is up but not yet on ${GITHUB_SHA} with a loaded model ..."
+            fi
+            sleep 10
+          done
+
+          echo "::error title=Deploy verification failed::${base}/health did not report a healthy, model-loaded service at ${GITHUB_SHA} within 10 minutes."
+          exit 1
+
+      - name: Verify the dashboard deploy
+        if: steps.trigger.outputs.dashboard == 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "${DASHBOARD_URL}" ]; then
+            echo "::warning title=Dashboard not verified::Repository variable DASHBOARD_URL is not set."
+            exit 0
+          fi
+          base="${DASHBOARD_URL%/}"
+          for attempt in $(seq 1 60); do
+            if curl -fsS --max-time 10 "${base}/_stcore/health"; then
+              echo; echo "Dashboard verified after ${attempt} attempt(s)."; exit 0
+            fi
+            sleep 10
+          done
+          echo "::error title=Dashboard verification failed::${base}/_stcore/health never answered ok."
+          exit 1

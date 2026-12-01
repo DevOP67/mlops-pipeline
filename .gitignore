@@ -5,3 +5,29 @@ mlruns/
 .env
 .DS_Store
 artifacts/
+
+# MLflow local backend store
+mlflow.db
+
+# Runtime logs
+logs/
+
+# Test & coverage output
+.coverage
+coverage.xml
+.pytest_cache/
+htmlcov/
+
+# Tooling caches
+.mypy_cache/
+.ruff_cache/
+
+# Local environments & build output
+.venv/
+*.egg-info/
+build/
+dist/
+
+# Raw datasets (CIC-IDS2017 is ~1 GB; never committed) and generated reports
+data/
+reports/

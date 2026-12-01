@@ -1,0 +1,12 @@
+# Streamlit dashboard image. Not part of the API image, never in base.txt.
+# The evidently pin must match requirements/monitor.txt (tests/test_release.py
+# checks this): setuptools' dynamic deps cannot use `-r` includes.
+streamlit==1.40.2
+requests==2.32.3
+pandas==2.2.3
+pyarrow==18.1.0
+PyYAML==6.0.2
+numpy==1.26.4
+# Client only (no server): live run history when MLFLOW_TRACKING_URI is reachable.
+mlflow-skinny==2.19.0
+evidently==0.7.23

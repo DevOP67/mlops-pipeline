@@ -1,0 +1,74 @@
+# ---------------------------------------------------------------------------
+# Build context exclusions.
+#
+# The single most important line here is `artifacts/`. A locally trained
+# Windows model.pkl must NEVER enter the build context: if it did, a stray
+# `COPY . .` would shadow the artifact produced by the `trainer` stage and the
+# image would ship a model nobody can reproduce.
+# ---------------------------------------------------------------------------
+artifacts/
+
+# VCS & CI
+.git
+.gitignore
+.gitattributes
+.github
+
+# Local environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python bytecode / caches
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Experiment tracking state (rebuilt cin the trainer stage / owned by the
+# mlflow service volume)
+mlruns/
+mlartifacts/
+mlflow.db
+
+# Tests are not shipped in the image
+tests/
+pytest.ini
+.coverage
+coverage.xml
+htmlcov/
+
+# Legacy shell-based deploy path (replaced by this Dockerfile)
+deploy/
+
+# Runtime logs
+logs/
+*.log
+
+# Docs & host-only tooling
+*.md
+docs/
+Makefile
+run.bat
+
+# Docker files themselves
+Dockerfile
+.dockerignore
+docker-compose*.yml
+
+# Secrets / editor noise
+.env
+.env.*
+.DS_Store
+.idea/
+.vscode/
+
+# Raw data and generated reports never enter an image
+data/
+reports/
