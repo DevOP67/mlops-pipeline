@@ -71,6 +71,8 @@ def model_info(request: Request, response: Response) -> dict:
         "library_versions": meta.library_versions,
         "git_sha": meta.git_sha,
         "source": loaded.source if loaded else None,
+        "global_importance": meta.global_importance,
+        "examples": meta.examples,
     }
 
 

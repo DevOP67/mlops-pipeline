@@ -1,25 +1,45 @@
-# Render blueprint.
+# Render blueprint -- two image-backed web services.
 #
-# Previously this used `env: python` with `buildCommand: ./deploy/render_build.sh`.
-# That could never work: every deploy/*.sh is committed mode 100644 (not
-# executable) with CRLF line endings, so Render failed with either
-# "Permission denied" or "set: Illegal option -\r". The whole shell build path
-# is gone -- the image is built from ./Dockerfile instead, which trains the
-# model in a build stage and bakes the artifact in.
+# Render does NOT build from source here. CI builds both images, smoke-tests
+# them, pushes them to GHCR, then calls each service's deploy hook with
+# `imgURL=ghcr.io/...:sha-<commit>`, so what goes live is byte-for-byte the
+# image that passed the smoke test. `autoDeploy: false` keeps Render from
+# deploying anything CI has not tested.
+#
+# Prerequisite: both GHCR packages must be public (GitHub -> Packages ->
+# package settings -> visibility), or add a registry credential in Render and
+# reference it with `creds`. See docs/deployment.md.
 services:
   - type: web
-    name: mlops-pipeline
-    runtime: docker
-    dockerfilePath: ./Dockerfile
-    dockerContext: .
+    name: ids-api
+    runtime: image
+    image:
+      url: ghcr.io/devop67/mlops-pipeline:latest
     plan: free
-    autoDeploy: true
+    autoDeploy: false
     healthCheckPath: /health
     envVars:
-      # PORT is injected by Render and honoured by the image CMD -- do not set it here.
-      - key: PYTHONPATH
-        value: /app
-      - key: MODEL_PATH
-        value: /app/artifacts/models/model.pkl
-      # No MLFLOW_TRACKING_URI: mlflow is a training-only dependency and is not
-      # installed in the runtime image. The model is baked in at build time.
+      # PORT is injected by Render and honoured by the image CMD -- do not set it.
+      # MODEL_PATH, PYTHONPATH, LOG_FORMAT and SERVICE_VERSION are baked into
+      # the image. No MLFLOW_TRACKING_URI: the model is baked in at build time.
+      - key: PREDICTION_LOG_PATH
+        # Ephemeral on the free plan (lost on restart/redeploy). Download it
+        # before a redeploy if you want to run drift on it.
+        value: /tmp/predictions.jsonl
+
+  - type: web
+    name: ids-dashboard
+    runtime: image
+    image:
+      url: ghcr.io/devop67/mlops-pipeline-dashboard:latest
+    plan: free
+    autoDeploy: false
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: API_URL
+        # Set to the ids-api public URL after its first deploy, e.g.
+        # https://ids-api-xxxx.onrender.com
+        sync: false
+      - key: MLFLOW_UI_URL
+        # Optional: only if you run an MLflow server somewhere reachable.
+        sync: false

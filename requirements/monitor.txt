@@ -1,0 +1,3 @@
+# Drift monitoring (Evidently). Never part of the serving image.
+# Needs Python >= 3.11.1: 3.11.0 has a typing bug Evidently trips over at import.
+evidently==0.7.23

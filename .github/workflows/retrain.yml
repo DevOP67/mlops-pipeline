@@ -1,42 +1,46 @@
 name: Retrain
 
-# Cadence: monthly, not weekly.
-# The training set is a static 150-row sklearn built-in dataset. Retraining it
-# every Sunday produces an identical model and a green checkmark that means
-# nothing. Monthly (plus on-demand) is honest; drift here comes from code and
-# dependency changes, not from new data.
+# Promote a model release (ADR-0004).
+#
+# Training happens out-of-band: CIC-IDS2017 is ~1 GB and is never downloaded by
+# CI. You train on the full data (Colab / locally), run
+# scripts/package_model.py, and publish the bundle as a GitHub Release. This
+# workflow then:
+#   1. downloads that release asset and verifies its sha256,
+#   2. gates it: primary metric >= floor AND >= the current production model,
+#   3. opens a PR that changes model.lock.json to the new release.
+#
+# Merging that PR is the promotion (ADR-0003): it runs CI, which builds the
+# image from the newly pinned bundle, smoke-tests it, publishes and deploys.
+# This workflow never deploys or promotes on its own.
+#
+# There is no cron. The dataset is static; a scheduled "retrain" would produce
+# the same model and a green checkmark that means nothing.
 on:
-  schedule:
-    - cron: "0 3 1 * *"
   workflow_dispatch:
     inputs:
-      n_estimators:
-        description: "RandomForest n_estimators (blank = use configs/config.yaml)"
-        required: false
-        default: ""
-      max_depth:
-        description: "RandomForest max_depth (blank = use configs/config.yaml)"
-        required: false
-        default: ""
+      release_tag:
+        description: "Release tag holding the model bundle, e.g. model-20261201"
+        required: true
       min_metric:
-        description: "Minimum primary metric required to open a promotion PR"
+        description: "Minimum primary metric (floor) required to open a promotion PR"
         required: false
-        default: "0.90"
+        default: "0.85"
+      tolerance:
+        description: "Allowed shortfall against the current production model's metric"
+        required: false
+        default: "0.0"
 
 concurrency:
   group: retrain-${{ github.ref }}
-  # Never cancel a training run midway; queue instead.
   cancel-in-progress: false
 
 env:
   PYTHON_VERSION: "3.11"
-  PYTHONPATH: .
-  MLFLOW_TRACKING_URI: file:./mlruns
-  METRICS_PATH: artifacts/metrics.json
 
 jobs:
-  retrain:
-    name: Retrain, gate and open promotion PR
+  promote:
+    name: Verify, gate and open promotion PR
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -50,112 +54,138 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-          cache-dependency-path: |
-            pyproject.toml
-            requirements/*.txt
 
-      - name: Install package with train extras
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[train]"
-
-      # Hyperparameters are passed as CLI flags. The previous version rewrote
-      # configs/config.yaml in a heredoc on the runner and then threw the runner
-      # away, so the override never reached the repository -- and the training
-      # run that "used" it was the only thing that ever saw it.
-      - name: Run training pipeline
-        id: train
+      # Inputs go through env, never straight into the script body, so a crafted
+      # tag cannot inject shell.
+      - name: Validate release tag
         run: |
           set -euo pipefail
-          args=()
-          if [ -n "${N_ESTIMATORS}" ]; then
-            args+=(--n-estimators "${N_ESTIMATORS}")
+          if ! [[ "${TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]]; then
+            echo "::error title=Bad input::release_tag must be alphanumerics, dots, dashes or underscores"
+            exit 1
           fi
-          if [ -n "${MAX_DEPTH}" ]; then
-            args+=(--max-depth "${MAX_DEPTH}")
-          fi
-          echo "Training with overrides: ${args[*]:-<none, using configs/config.yaml>}"
-          python -m src.pipeline.train_pipeline "${args[@]}"
         env:
-          N_ESTIMATORS: ${{ github.event.inputs.n_estimators }}
-          MAX_DEPTH: ${{ github.event.inputs.max_depth }}
+          TAG: ${{ github.event.inputs.release_tag }}
 
-      # A gate that actually gates. The old one echoed a message in BOTH
-      # branches of its `if`, so the "failure" path exited 0 and promotion
-      # continued regardless of accuracy.
+      - name: Record current production metric
+        id: current
+        run: |
+          set -euo pipefail
+          url="$(jq -r '.url' model.lock.json)"
+          if [[ "${url}" == REPLACE* ]]; then
+            echo "No model pinned yet: the first release only has to clear the floor."
+            echo "value=" >> "$GITHUB_OUTPUT"
+            echo "tag=none" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=$(jq -r '.primary_value' model.lock.json)" >> "$GITHUB_OUTPUT"
+            echo "tag=$(jq -r '.tag' model.lock.json)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release asset
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "${TAG}" --pattern "${TAG}.tar.gz" --dir dist
+          ls -l dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag }}
+
+      # Write the candidate lock pointing at the asset's public URL, with the
+      # sha256 of the bytes actually downloaded. fetch_model.py then re-verifies
+      # and extracts through exactly the code path the Docker build uses.
+      - name: Build candidate lock and verify the bundle
+        run: |
+          set -euo pipefail
+          bundle="dist/${TAG}.tar.gz"
+          sha="$(sha256sum "${bundle}" | cut -d' ' -f1)"
+          mkdir -p candidate
+          tar -xzf "${bundle}" -C candidate metrics.json models/metadata.json
+          jq -n \
+            --arg tag "${TAG}" \
+            --arg url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${TAG}.tar.gz" \
+            --arg sha "${sha}" \
+            --argjson size "$(stat -c %s "${bundle}")" \
+            --slurpfile metrics candidate/metrics.json \
+            --slurpfile meta candidate/models/metadata.json \
+            '{
+              lock_version: 1, tag: $tag, url: $url, sha256: $sha, size_bytes: $size,
+              model_name: $meta[0].model_name, classes: $meta[0].target.classes,
+              primary_metric: $metrics[0].primary_metric, primary_value: $metrics[0].primary_value,
+              n_test: $metrics[0].n_test, trained_at: $meta[0].created_at, git_sha: $meta[0].git_sha
+            }' > model.lock.candidate.json
+          cat model.lock.candidate.json
+
+          # Same verification the image build performs, against the local copy.
+          jq --arg path "${bundle}" '.url = $path' model.lock.candidate.json > /tmp/local.lock.json
+          python scripts/fetch_model.py --lock /tmp/local.lock.json --dest verified
+        env:
+          TAG: ${{ github.event.inputs.release_tag }}
+
       - name: Metric gate
         id: gate
         run: |
-          python scripts/check_metrics.py \
-            --metrics "${METRICS_PATH}" \
-            --min "${MIN_METRIC}"
+          set -euo pipefail
+          args=(--metrics verified/metrics.json --min "${MIN_METRIC}")
+          if [ -n "${CURRENT}" ]; then
+            args+=(--must-beat "${CURRENT}" --tolerance "${TOLERANCE}")
+          fi
+          python scripts/check_metrics.py "${args[@]}"
         env:
-          MIN_METRIC: ${{ github.event.inputs.min_metric || '0.90' }}
+          MIN_METRIC: ${{ github.event.inputs.min_metric || '0.85' }}
+          TOLERANCE: ${{ github.event.inputs.tolerance || '0.0' }}
+          CURRENT: ${{ steps.current.outputs.value }}
 
-      - name: Upload model artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: retrained-model-${{ github.run_id }}
-          path: |
-            artifacts/
-            mlruns/
-            configs/config.yaml
-          if-no-files-found: warn
-          retention-days: 30
-
-      # artifacts/ is gitignored, so force-stage the metrics file before handing
-      # over to create-pull-request (which will not pick up ignored paths).
-      - name: Stage promotion changes
+      - name: Stage promotion change
         run: |
           set -euo pipefail
-          git add --force "${METRICS_PATH}" configs/config.yaml
-          git --no-pager diff --cached --stat
+          mv model.lock.candidate.json model.lock.json
+          git add model.lock.json
+          git --no-pager diff --cached
 
-      # Promotion is a pull request, reviewed by a human, not a fire-and-forget
-      # workflow dispatch at a workflow ('cd.yml') that no longer exists.
-      # Merging the PR to main is what runs CI -> docker -> deploy.
       - name: Open promotion pull request
         id: pr
         uses: peter-evans/create-pull-request@v7
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          branch: automated/retrain-${{ github.run_id }}
+          branch: automated/promote-${{ github.event.inputs.release_tag }}
           delete-branch: true
-          commit-message: "chore(model): retrain -- ${{ steps.gate.outputs.primary_metric }}=${{ steps.gate.outputs.primary_value }}"
-          title: "Model promotion: ${{ steps.gate.outputs.primary_metric }} = ${{ steps.gate.outputs.primary_value }}"
+          add-paths: model.lock.json
+          commit-message: "chore(model): promote ${{ github.event.inputs.release_tag }} -- ${{ steps.gate.outputs.primary_metric }}=${{ steps.gate.outputs.primary_value }}"
+          title: "Model promotion: ${{ github.event.inputs.release_tag }} (${{ steps.gate.outputs.primary_metric }} = ${{ steps.gate.outputs.primary_value }})"
           labels: |
             model-promotion
             automated
           body: |
-            Automated retraining run [#${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+            Promotion run [#${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
 
             | | |
             |---|---|
-            | Trigger | `${{ github.event_name }}` |
-            | Base commit | `${{ github.sha }}` |
+            | Candidate release | `${{ github.event.inputs.release_tag }}` |
+            | Current production | `${{ steps.current.outputs.tag }}` (${{ steps.current.outputs.value || 'none' }}) |
             | Primary metric | `${{ steps.gate.outputs.primary_metric }}` = **${{ steps.gate.outputs.primary_value }}** |
-            | Threshold | `${{ github.event.inputs.min_metric || '0.90' }}` |
-            | n_estimators | `${{ github.event.inputs.n_estimators || 'from configs/config.yaml' }}` |
-            | max_depth | `${{ github.event.inputs.max_depth || 'from configs/config.yaml' }}` |
+            | Floor | `${{ github.event.inputs.min_metric || '0.85' }}` |
+            | Tolerance vs production | `${{ github.event.inputs.tolerance || '0.0' }}` |
 
-            The metric gate (`scripts/check_metrics.py`) passed, otherwise this PR
-            would not exist.
+            The bundle's sha256 was verified and the metric gate (`scripts/check_metrics.py`)
+            passed, otherwise this PR would not exist. Review the per-class report in the
+            release notes / MLflow run before merging -- the macro average can hide a
+            regression on a rare attack class.
 
-            **Merging this PR is the promotion.** It runs CI (lint, tests,
-            container smoke test) and, on green, publishes the image and deploys.
+            **Merging this PR is the promotion.** CI then builds the image from the newly
+            pinned bundle, smoke-tests it (including `/explain`), publishes to GHCR and
+            deploys to Render.
 
       - name: Summarise
         if: always()
         run: |
           {
-            echo "### Retrain run"
+            echo "### Promotion run"
             echo
             if [ -n "${PR_URL}" ]; then
               echo "Promotion PR: ${PR_URL}"
             else
-              echo "No promotion PR was opened (gate failed, or nothing changed)."
+              echo "No promotion PR was opened (verification or gate failed, or nothing changed)."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
         env:

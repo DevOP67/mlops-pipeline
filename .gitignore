@@ -27,3 +27,7 @@ htmlcov/
 *.egg-info/
 build/
 dist/
+
+# Raw datasets (CIC-IDS2017 is ~1 GB; never committed) and generated reports
+data/
+reports/

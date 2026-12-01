@@ -30,7 +30,7 @@ class TestHealthAndReadiness:
 
     def test_root_payload_is_unchanged(self, client):
         """Existing clients assert on this exact message."""
-        assert client.get("/").json() == {"message": "Iris Intelligence API is running"}
+        assert client.get("/").json() == {"message": "MLOps Inference API is running"}
 
 
 class TestDegradation:
@@ -97,8 +97,8 @@ class TestIntrospection:
     def test_metrics_endpoint_exposes_prometheus_counters(self, client):
         client.post("/predict", json=SETOSA)
         text = client.get("/metrics").text
-        assert "iris_predictions_total" in text
-        assert "iris_prediction_latency_seconds" in text
+        assert "model_predictions_total" in text
+        assert "model_prediction_latency_seconds" in text
 
     def test_ui_renders_a_real_form(self, client):
         """The previous /ui was a static string with no inputs at all."""

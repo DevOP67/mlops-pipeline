@@ -22,6 +22,20 @@ class SplitData(NamedTuple):
     y_test: pd.Series
 
 
+def cap_per_class(X: pd.DataFrame, y: pd.Series, cap: int, random_state: int = 42) -> tuple[pd.DataFrame, pd.Series]:
+    """Downsample every class to at most ``cap`` rows; smaller classes are kept whole.
+
+    Applied to the TRAIN split only. Capping before the split would also reshape
+    the test set's class mix, and precision measured on a rebalanced test set
+    overstates how the model behaves on real, majority-benign traffic.
+    """
+    if cap <= 0:
+        raise ValueError(f"train_max_per_class must be positive, got {cap}")
+    keep = y.groupby(y, group_keys=False).apply(lambda s: s.sample(n=min(len(s), cap), random_state=random_state)).index
+    keep = X.index.intersection(keep)
+    return X.loc[keep], y.loc[keep]
+
+
 class Preprocessor:
     def __init__(self, config: Any) -> None:
         self.config = config
@@ -50,6 +64,11 @@ class Preprocessor:
             shuffle=cfg.get("shuffle", True),
             stratify=stratify,
         )
+
+        cap = cfg.get("train_max_per_class")
+        if cap:
+            X_train, y_train = cap_per_class(X_train, y_train, int(cap), random_state)
+            self.logger.info("Capped train split at %d rows/class -> %d rows (test untouched)", cap, len(X_train))
         return SplitData(X_train, X_test, y_train, y_test)
 
     def feature_stats(self, X_train: pd.DataFrame, slack: float = 0.5) -> list[FeatureSpec]:

@@ -3,15 +3,19 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "iris-intelligence"
-version = "0.2.0"
-description = "End-to-end MLOps pipeline: train, track, test, containerize and serve a config-driven sklearn model."
+name = "mlops-pipeline"
+version = "0.3.0"
+description = "Config-driven MLOps pipeline serving a CIC-IDS2017 network intrusion detector: train, track, explain, monitor, containerize."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dynamic = ["dependencies", "optional-dependencies"]
 
 [project.scripts]
+mlops-train = "src.pipeline.train_pipeline:main"
+mlops-promote = "src.pipeline.promote:main"
+mlops-drift = "src.pipeline.drift:main"
+# Kept as aliases for one release so existing muscle memory and scripts work.
 iris-train = "src.pipeline.train_pipeline:main"
 iris-promote = "src.pipeline.promote:main"
 
@@ -21,6 +25,8 @@ dependencies = { file = ["requirements/base.txt"] }
 [tool.setuptools.dynamic.optional-dependencies]
 train = { file = ["requirements/train.txt"] }
 dev = { file = ["requirements/dev.txt"] }
+monitor = { file = ["requirements/monitor.txt"] }
+dashboard = { file = ["requirements/dashboard.txt"] }
 
 [tool.setuptools]
 packages = [
@@ -29,6 +35,7 @@ packages = [
     "backend.services",
     "src",
     "src.components",
+    "src.monitoring",
     "src.pipeline",
     "src.utils",
 ]

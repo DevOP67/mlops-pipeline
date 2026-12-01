@@ -31,7 +31,7 @@ __pycache__/
 build/
 dist/
 
-# Experiment tracking state (rebuilt in the trainer stage / owned by the
+# Experiment tracking state (rebuilt cin the trainer stage / owned by the
 # mlflow service volume)
 mlruns/
 mlartifacts/
@@ -68,3 +68,7 @@ docker-compose*.yml
 .DS_Store
 .idea/
 .vscode/
+
+# Raw data and generated reports never enter an image
+data/
+reports/

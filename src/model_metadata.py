@@ -47,6 +47,15 @@ class ModelMetadata:
     git_sha: str | None = None
     mlflow_run_id: str | None = None
     registered_version: str | None = None
+    # The serving policy (bounds handling, batch size) the model was trained to
+    # be served under. Travels with the artifact so an API built from one config
+    # can never serve another config's model under the wrong policy.
+    serving: dict[str, Any] = field(default_factory=dict)
+    # Mean |SHAP| on a held-out sample (empty if the model can't be explained).
+    global_importance: dict[str, Any] = field(default_factory=dict)
+    # Real held-out rows, one per class: {"label": ..., "features": {...}}.
+    # Feed the dashboard's "load example" buttons and the CI smoke test.
+    examples: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def feature_names(self) -> list[str]:
@@ -75,6 +84,9 @@ class ModelMetadata:
             git_sha=d.get("git_sha"),
             mlflow_run_id=d.get("mlflow_run_id"),
             registered_version=d.get("registered_version"),
+            serving=d.get("serving") or {},
+            global_importance=d.get("global_importance") or {},
+            examples=d.get("examples") or [],
         )
 
     def save(self, path: str) -> None:

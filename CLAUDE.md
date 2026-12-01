@@ -4,39 +4,68 @@ Guidance for Claude Code when working in this repository.
 
 ## What this project is
 
-An MLOps reference pipeline: config-driven training, MLflow tracking, a FastAPI
-inference service, a Docker image published to GHCR, and CI-gated deployment.
-The model is deliberately trivial (Iris) — **the infrastructure is the subject**.
-When choosing between "make the model better" and "make the pipeline more
-honest/reproducible", always choose the latter. Iris scoring 1.00 is a property
-of the dataset, not an achievement, and must never be presented as one.
+An MLOps pipeline around a **network intrusion detector**: LightGBM on
+CIC-IDS2017 (`configs/config.yaml`), config-driven training, MLflow tracking,
+exact SHAP explanations (`POST /explain`), Evidently drift checks
+(`mlops-drift`), a FastAPI inference service, a Streamlit dashboard
+(`dashboard/`), images on GHCR, and CI-gated deployment to Render.
+
+**The system is still the subject.** When choosing between "make the model
+better" and "make the pipeline more honest/reproducible", choose the latter.
+CIC-IDS2017 scores are known to be optimistic (lab data, random split,
+`destination_port` as a feature) — never present them as real-world detection
+performance, and never put a number in the docs that wasn't measured.
+
+Iris lives on as `configs/examples/iris.yaml`: the fast, offline config that
+`tests/conftest.py` trains for the API tests. Iris scoring 1.00 is a property of
+the dataset and must never be presented as an achievement.
+
+### Training is out-of-band (ADR-0004)
+
+The CIC data (~1 GB) is never in the repo, CI, or an image build. The production
+model is trained locally/Colab, bundled by `scripts/package_model.py`, published
+as a GitHub Release asset, and pinned by url + sha256 in `model.lock.json`.
+`scripts/fetch_model.py` verifies it at image **build** time (never at boot).
+`model.lock.json` changes only via the PR that `retrain.yml` opens after its gate.
+While the lock is the placeholder, CI builds with `MODEL_SOURCE=train` (Iris) for
+the smoke test and **must not** publish or deploy — keep it that way.
+`tests/fixtures/cicids_tiny/` is SYNTHETIC (regenerate with
+`make_cicids_tiny.py`); it tests wiring, never model quality.
 
 ## Layout
 
 ```
 backend/
-  app.py                    FastAPI app; router registration, lifespan
-  routes/predict.py         /predict and related endpoints
+  app.py                    FastAPI app; router registration, lifespan, /ui
+  routes/predict.py         /predict, /predict/batch
+  routes/explain.py         /explain (prediction + exact SHAP contributions)
+  routes/health.py          /health, /ready, /model, /metrics
   services/model_service.py Loads the trained artifact from disk
 src/
   config.py                 Config load + validation + allowlisted dotted imports
-  model_metadata.py         Metadata written alongside the artifact
+  model_metadata.py         Training->serving contract (schema, serving policy, importance, examples)
   components/
-    data_ingestion.py       Dataset loading (sklearn / csv / parquet)
-    preprocessing.py        Split + scaling
+    data_ingestion.py       sklearn / csv / parquet; globs, slug names, inf/dup cleaning, target_map
+    preprocessing.py        Split (+ train-only per-class cap) and feature bounds
     model_trainer.py        Builds and fits the sklearn Pipeline
-    evaluation.py           Metrics + MLflow logging
+    evaluation.py           Metrics + per-class report + confusion matrix
+    explainability.py       Native LightGBM TreeSHAP; numpy only, imported by backend
+  monitoring/io.py          Drift inputs (prediction log / csv / parquet); no Evidently import
   pipeline/
-    train_pipeline.py       Orchestrates the components; the training entrypoint
-    promote.py              Moves the MLflow production alias
-  utils/logger.py           configure_logging() + get_logger()
+    train_pipeline.py       Training entrypoint (mlops-train)
+    drift.py                Evidently drift report (mlops-drift); exit 1 on drift
+    promote.py              Moves the MLflow staging/production alias
+  utils/                    logger.py, text.py (slugify, shared by train + serve)
 configs/
-  config.yaml               Single source of truth; commented, authoritative
+  config.yaml               CIC-IDS2017 LightGBM; commented, authoritative
+  examples/iris.yaml        Fast offline config trained by the test fixtures
   examples/custom_csv.yaml  Proof the abstraction holds: other data + estimator
-scripts/check_metrics.py    The promotion metric gate used by retrain.yml
-tests/                      pytest: conftest.py, test_api.py, test_pipeline.py
-requirements/               base.txt / train.txt / dev.txt, exposed as extras
-docs/adr/                   Architecture decision records
+dashboard/                  Streamlit app (Home + pages/) and its own Dockerfile
+scripts/                    check_metrics.py (gate), package_model.py, fetch_model.py
+tests/                      pytest; fixtures/cicids_tiny is synthetic
+requirements/               base / train / dev / monitor / dashboard, exposed as extras
+model.lock.json             The pinned production model release (url + sha256)
+docs/                       deployment.md (runbook), adr/
 .github/workflows/          ci.yml, retrain.yml — only these two
 ```
 
@@ -44,29 +73,41 @@ Import style is absolute from the repo root (`from src.components... import`),
 which requires `PYTHONPATH=.`. This is set in `pyproject.toml` under
 `[tool.pytest.ini_options] env` for tests and must be set manually elsewhere.
 
-Console entrypoints declared in `pyproject.toml`: `iris-train` and `iris-promote`.
+Console entrypoints in `pyproject.toml`: `mlops-train`, `mlops-promote`,
+`mlops-drift` (`iris-train` / `iris-promote` remain as aliases for one release).
 
 ## Running things
 
 Install (editable, with the extras you need):
 
 ```bash
-pip install -e ".[train,dev]"   # dev-only work can use just ".[dev]"
+pip install -e ".[train,monitor,dashboard,dev]"   # dev-only work can use just ".[dev]"
 ```
 
-`base.txt` is serving-only and deliberately excludes MLflow — the runtime image
-must not gain a training dependency. If you add an import to `backend/`, check
-which requirements file it belongs in.
+`base.txt` is serving-only and deliberately excludes MLflow, Evidently,
+Streamlit and `shap` (a test enforces this). LightGBM and pandas ARE serving
+deps (the pickle needs them). If you add an import to `backend/`, check which
+requirements file it belongs in. Evidently needs Python >= 3.11.1 — 3.11.0 has a
+typing bug it trips over at import, and its tests skip there.
 
 Training (file-based MLflow, no server needed):
 
 ```bash
-PYTHONPATH=. MLFLOW_TRACKING_URI=file:./mlruns python -m src.pipeline.train_pipeline
+# headline config: needs the CIC CSVs
+CICIDS_DATA_DIR=/path/to/MachineLearningCVE PYTHONPATH=. MLFLOW_TRACKING_URI=file:./mlruns python -m src.pipeline.train_pipeline
+# fast offline example
+PYTHONPATH=. python -m src.pipeline.train_pipeline --config configs/examples/iris.yaml
 ```
 
-It accepts `--n-estimators` / `--max-depth` overrides as CLI flags. Do **not**
-reintroduce the old pattern of rewriting `configs/config.yaml` on a CI runner —
-the runner is thrown away, so the override never reaches the repository.
+It accepts `--set key=value`, `--param NAME=VALUE` (classifier params),
+`--n-estimators` and `--max-depth`. Do **not** reintroduce the old pattern of
+rewriting `configs/config.yaml` on a CI runner — the runner is thrown away, so
+the override never reaches the repository.
+
+The serving policy (`serving:` block) is written into `metadata.json` and the
+API uses the **model's** policy over the global config's. Don't regress that:
+otherwise whichever config is the default decides how another config's model is
+validated (the IDS config flags out-of-range input, Iris rejects it with 422).
 
 Training writes `artifacts/models/model.pkl` plus `metadata.json` and
 `metrics.json`. **Training must run before the API can serve predictions
@@ -95,16 +136,22 @@ API tests need. CI has no pre-train step on purpose: if a fresh clone cannot
 train on demand, that is a real bug and the test job is the regression test for
 it. Do not "fix" a failing test job by adding a training step to the workflow.
 
-Docker (`Dockerfile` is multi-stage: `deps` → `trainer` → `runtime`):
+Docker (`Dockerfile`: `deps` → `model-release` | `model-train` → `runtime`,
+selected by build arg `MODEL_SOURCE`, default `release`; `trainer` aliases
+`model-train`). The dashboard has its own `dashboard/Dockerfile` because Render
+blueprints cannot pick a build target. Full runbook: `docs/deployment.md`.
 
 ```bash
-docker compose up                              # API on :8000, MLflow UI on :5000
-docker compose --profile train up trainer      # training run against the tracking server
-docker run -p 8000:8000 ghcr.io/devop67/mlops-pipeline:latest
+docker compose up --build                       # api :8000, dashboard :8501, MLflow :5000
+MODEL_SOURCE=train docker compose up --build    # before the first release is pinned
+docker compose --profile train up trainer       # training run against the tracking server
 ```
 
 `api` has no `depends_on` for the tracking server, deliberately — the model is
-baked in, so there is no runtime coupling. Do not add one.
+baked in, so there is no runtime coupling. Do not add one. Render services are
+image-backed (`runtime: image`): CI deploys the exact `:sha-<commit>` image it
+smoke-tested via the deploy hook's `imgURL`. Don't switch them back to building
+from source.
 
 `Makefile` wraps most of these, but its `PYTHON` variable points at
 `venv/Scripts/python` (Windows). On Linux/macOS override it:
@@ -144,9 +191,15 @@ Rules to preserve:
 - **Keep `configs/examples/custom_csv.yaml` working.** It is the evidence for
   the repo's headline claim — a different dataset and a different estimator with
   zero Python edited. A schema change that breaks it breaks the claim.
-- **Don't reduce evaluation to one metric.** Iris scores accuracy 1.0, which
-  carries no signal; the multi-metric list and confusion matrix exist precisely
-  because of that.
+- **Don't reduce evaluation to one metric.** At ~80% benign traffic, accuracy
+  carries almost no signal (Iris scores 1.0 for a different reason). The
+  multi-metric list, the per-class report in `metrics.json`, and the confusion
+  matrix exist precisely because of that.
+- **Never rebalance the test split.** `data.split.train_max_per_class` caps the
+  train split only; capping before the split would inflate precision.
+- **Dataset quirks go in config, not code.** Column cleanup, label merges, inf
+  handling and duplicate removal are generic ingestion options; don't add a
+  CIC-specific branch.
 
 ## Serving
 
@@ -170,8 +223,13 @@ Endpoint contract:
   distinct; collapsing them breaks orchestrator behaviour in both directions.
 - `/predict` — returns the class **label** plus per-class probabilities under a
   `prediction` key. Do not regress this to a bare integer. Field names come from
-  `data.rename_columns`; inputs outside the training bounds return 422.
-- `/model` — metadata about the loaded artifact.
+  the (normalized / renamed) training columns; out-of-bounds handling follows
+  the model's own `serving.input` policy (422 for Iris, flag-and-serve for IDS).
+- `/explain` — a superset of the `/predict` response plus `explanation`. Exact
+  native TreeSHAP (LightGBM only); anything else returns **501**, never an
+  approximation. Do not add the `shap` package to `base.txt`.
+- `/model` — metadata about the loaded artifact, including `examples` (real
+  held-out rows) that the CI smoke test and the dashboard depend on.
 - `/metrics` — Prometheus exposition format.
 
 ## MLflow
@@ -186,9 +244,11 @@ SQLite backend (`mlflow.db`) is dev-mode and single-user — do not build featur
 that assume concurrent writers.
 
 `registry.auto_promote` may move the **staging** alias unattended. The
-**production** alias moves only through a merged pull request — `retrain.yml`
-gates on `scripts/check_metrics.py` and then opens a PR; it must never deploy or
-promote to production directly. See `docs/adr/0003-promotion-via-pull-request.md`.
+**production** model moves only through a merged pull request — `retrain.yml`
+(manual, input `release_tag`) verifies the release asset's sha256, gates on
+`scripts/check_metrics.py --must-beat <current lock value>`, then opens a PR that
+changes `model.lock.json`; it must never deploy or promote directly. There is no
+cron on purpose (static dataset). See ADR-0003 and ADR-0004.
 
 ## Conventions
 
@@ -196,7 +256,7 @@ promote to production directly. See `docs/adr/0003-promotion-via-pull-request.md
 - **Imports: `isort`, profile `black`, line length 120.**
 - **Linting: `flake8`**, configured in `.flake8` (max line 120, ignoring
   E203/W503 for black compatibility). CI's `quality` job runs `flake8`,
-  `black --check` and `isort --check-only` over `src backend tests scripts`, and
+  `black --check` and `isort --check-only` over `src backend tests scripts dashboard`, and
   a failure blocks the PR — run `make format` before pushing.
 - **Coverage floor lives in `pyproject.toml`** (`[tool.coverage.report]
   fail_under`), not in the workflow. Change it in one place; do not hardcode a

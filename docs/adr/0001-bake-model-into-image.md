@@ -1,6 +1,9 @@
 # ADR-0001: Bake the trained model into the container image
 
-- **Status:** Accepted
+- **Status:** Accepted; **partially superseded by [ADR-0004](0004-out-of-band-training-release-assets.md)**
+  (2026-12-01). The model is still baked in at build time with no boot-time fetch. What changed is that the
+  production model is now trained out-of-band and fetched (sha256-verified) during the build, instead of being
+  trained during it.
 - **Date:** 2026-09-06
 - **Deciders:** DevOP67
 

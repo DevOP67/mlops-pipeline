@@ -1,0 +1,7 @@
+{
+  "lock_version": 1,
+  "tag": "unreleased",
+  "url": "REPLACE_ME: run scripts/package_model.py after the first full training run (docs/deployment.md)",
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "note": "Placeholder. The Docker build fails with an actionable message until a real model release is pinned here."
+}

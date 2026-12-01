@@ -64,6 +64,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Metric name to check. Defaults to the file's 'primary_metric'.",
     )
+    parser.add_argument(
+        "--must-beat",
+        dest="must_beat",
+        type=float,
+        default=None,
+        help="Also require value >= this (e.g. the production model's value from model.lock.json).",
+    )
+    parser.add_argument(
+        "--tolerance",
+        type=float,
+        default=0.0,
+        help="Allowed shortfall against --must-beat, to absorb evaluation noise (default: 0).",
+    )
     return parser.parse_args(argv)
 
 
@@ -135,12 +148,16 @@ def main(argv: list[str] | None = None) -> int:
         print(exc, file=sys.stderr)
         return EXIT_BAD_INPUT
 
-    passed = value >= args.minimum
+    meets_floor = value >= args.minimum
+    beats_current = args.must_beat is None or value >= args.must_beat - args.tolerance
+    passed = meets_floor and beats_current
 
     print(f"Metrics file : {args.metrics}")
     print(f"Metric       : {name}")
     print(f"Value        : {value:.6f}")
     print(f"Threshold    : {args.minimum:.6f}")
+    if args.must_beat is not None:
+        print(f"Must beat    : {args.must_beat:.6f} (tolerance {args.tolerance:.6f})")
 
     other = document.get("metrics")
     if isinstance(other, dict) and other:
@@ -158,7 +175,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"PASS: {name}={value:.6f} meets the minimum of {args.minimum:.6f}.")
         return EXIT_OK
 
-    print(f"FAIL: {name}={value:.6f} is below the minimum of {args.minimum:.6f}. Blocking promotion.")
+    if not meets_floor:
+        print(f"FAIL: {name}={value:.6f} is below the minimum of {args.minimum:.6f}. Blocking promotion.")
+    else:
+        print(
+            f"FAIL: {name}={value:.6f} does not beat the current model's {args.must_beat:.6f} "
+            f"(tolerance {args.tolerance:.6f}). Blocking promotion."
+        )
     return EXIT_BELOW_THRESHOLD
 
 

@@ -9,19 +9,12 @@ here. ``app.openapi()`` is overridden to splice the real schema into /docs, whic
 keeps Swagger honest without making a missing model an import-time crash.
 """
 
-import re
 from typing import Any
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, create_model
 
 from src.model_metadata import ModelMetadata
-
-_NON_WORD = re.compile(r"[^0-9a-zA-Z]+")
-
-
-def slugify(name: str) -> str:
-    """'sepal length (cm)' -> 'sepal_length_cm'."""
-    return _NON_WORD.sub("_", name).strip("_").lower()
+from src.utils.text import slugify  # noqa: F401 - re-exported for existing importers
 
 
 def build_request_model(meta: ModelMetadata, serving: dict | None = None) -> type[BaseModel]:

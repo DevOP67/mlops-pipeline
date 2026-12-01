@@ -9,8 +9,18 @@ from src.config import ConfigError, apply_overrides, load_config, migrate_legacy
 class TestShippedConfig:
     def test_loads(self):
         config = load_config()
-        assert config.model["registered_name"] == "IrisClassifier"
-        assert config.get("data.source.type") == "sklearn"
+        assert config.model["registered_name"] == "IntrusionDetector"
+        assert config.get("data.source.type") == "csv"
+        assert config.model["steps"][-1]["class"] == "lightgbm.LGBMClassifier"
+
+    @pytest.mark.parametrize("name", ["iris.yaml", "custom_csv.yaml"])
+    def test_example_configs_still_validate(self, project_root, name):
+        """custom_csv.yaml is the evidence for the zero-Python-edits claim."""
+        load_config(project_root / "configs" / "examples" / name)
+
+    def test_cicids_data_dir_env_drives_the_source_path(self, monkeypatch):
+        monkeypatch.setenv("CICIDS_DATA_DIR", "/mnt/drive/cic")
+        assert load_config().get("data.source.path") == "/mnt/drive/cic/*.csv"
 
     def test_dotted_get_with_default(self):
         config = load_config()

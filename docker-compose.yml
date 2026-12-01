@@ -1,16 +1,20 @@
 # ===========================================================================
-# Local development stack for Iris Intelligence.
+# Local stack.
 #
+#   docker compose up                     -> api :8000, dashboard :8501, mlflow :5000
 #   docker compose up api                 -> API only. Works standalone: the
 #                                            model is baked into the image, so
-#                                            there is NO runtime coupling to
-#                                            the tracking server. `api` has no
+#                                            there is NO runtime coupling to the
+#                                            tracking server. `api` has no
 #                                            depends_on for exactly that reason.
-#   docker compose up mlflow              -> tracking UI on :5000
-#   docker compose --profile train up trainer
-#                                         -> retrain against the live tracking
-#                                            server. Behind a profile so a
-#                                            plain `up` never retrains.
+#   CICIDS_DATA_DIR=/path/to/csvs docker compose --profile train up trainer
+#                                         -> train the IDS config on the full
+#                                            data, logged to the mlflow service.
+#
+# Model source for the api/dashboard images (build arg MODEL_SOURCE):
+#   release (default) -- the bundle pinned in model.lock.json
+#   train             -- train TRAIN_CONFIG in-build (e.g. the Iris example):
+#   MODEL_SOURCE=train docker compose up --build
 # ===========================================================================
 
 services:
@@ -19,22 +23,46 @@ services:
       context: .
       dockerfile: Dockerfile
       target: runtime
-    image: iris-intelligence:local
-    container_name: iris-api
+      args:
+        MODEL_SOURCE: ${MODEL_SOURCE:-release}
+        TRAIN_CONFIG: ${TRAIN_CONFIG:-configs/examples/iris.yaml}
+    image: mlops-api:local
+    container_name: mlops-api
     ports:
       - "8000:8000"
     environment:
       PORT: "8000"
-      MODEL_PATH: /app/artifacts/models/model.pkl
-      PYTHONPATH: /app
+      PREDICTION_LOG_PATH: /tmp/logs/predictions.jsonl
+    volumes:
+      # The prediction log lands on the host, ready for `mlops-drift --current`.
+      - ./logs:/tmp/logs
     # Healthcheck is inherited from the image's HEALTHCHECK (urllib -> /health).
     restart: unless-stopped
 
+  dashboard:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+      args:
+        MODEL_SOURCE: ${MODEL_SOURCE:-release}
+    image: mlops-dashboard:local
+    container_name: mlops-dashboard
+    ports:
+      - "8501:8501"
+    environment:
+      PORT: "8501"
+      API_URL: http://api:8000
+      # Live run history on the Model & Experiments page.
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_UI_URL: http://localhost:5000
+    depends_on:
+      - api
+    restart: unless-stopped
+
   mlflow:
-    # Tag verified to exist on ghcr.io (linux/amd64 + linux/arm64) and pinned
-    # to the same MLflow version as requirements/train.txt.
+    # Pinned to the same MLflow version as requirements/train.txt.
     image: ghcr.io/mlflow/mlflow:v2.19.0
-    container_name: iris-mlflow
+    container_name: mlops-mlflow
     working_dir: /mlflow
     command: >
       mlflow server
@@ -65,20 +93,23 @@ services:
       context: .
       dockerfile: Dockerfile
       target: trainer
-    image: iris-intelligence-trainer:local
-    container_name: iris-trainer
+    image: mlops-trainer:local
+    container_name: mlops-trainer
     environment:
-      # Overrides the file-backed store baked into the trainer stage.
       MLFLOW_TRACKING_URI: http://mlflow:5000
       PYTHONPATH: /app
+      # Run-time override: the image bakes the Iris example, this trains the IDS config.
+      TRAIN_CONFIG: configs/config.yaml
+      CICIDS_DATA_DIR: /data/cicids2017
     volumes:
-      # Retrained model lands on the host so you can inspect it. It is never
-      # read back into a build: .dockerignore excludes artifacts/.
+      # Read-only: training never modifies the raw data.
+      - ${CICIDS_DATA_DIR:-./data/raw/cicids2017}:/data/cicids2017:ro
+      # The trained bundle lands on the host for scripts/package_model.py. It is
+      # never read back into a build: .dockerignore excludes artifacts/.
       - ./artifacts:/app/artifacts
     depends_on:
       mlflow:
         condition: service_healthy
-    command: ["python", "-m", "src.pipeline.train_pipeline"]
     restart: "no"
 
 volumes:

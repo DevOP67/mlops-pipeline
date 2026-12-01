@@ -4,7 +4,7 @@
 #  On Windows with Git Bash or WSL, use:  bash -c "make <target>"
 # ==============================================================================
 
-.PHONY: help setup train serve test lint format clean logs status
+.PHONY: help setup train train-local train-iris serve dashboard drift package test lint format clean logs status
 
 # Cross-platform venv layout: Windows puts binaries in Scripts/, POSIX in bin/.
 ifeq ($(OS),Windows_NT)
@@ -28,7 +28,7 @@ help:  ## 📋 Show this help message
 setup: ## 🐍 Create virtualenv and install all dependencies
 	python -m venv venv
 	$(PIP) install --upgrade pip
-	$(PIP) install -e ".[train,dev]"
+	$(PIP) install -e ".[train,monitor,dashboard,dev]"
 	@echo "✅ Environment ready. Run 'make serve' to start the API."
 
 # ── Pipeline ──────────────────────────────────────────────────────────────────
@@ -44,9 +44,19 @@ train: ## 🤖 Run the ML training pipeline
 	PYTHONPATH=$(PYTHONPATH) MLFLOW_TRACKING_URI=http://127.0.0.1:5000 \
 	  $(PYTHON) -m src.pipeline.train_pipeline
 
-train-local: ## 🤖 Run training with file-based MLflow (no server needed)
+train-local: ## 🤖 Train the IDS config with file-based MLflow (needs CICIDS_DATA_DIR)
 	PYTHONPATH=$(PYTHONPATH) MLFLOW_TRACKING_URI=file:./mlruns \
 	  $(PYTHON) -m src.pipeline.train_pipeline
+
+train-iris: ## 🤖 Train the fast offline Iris example (no data download)
+	PYTHONPATH=$(PYTHONPATH) MLFLOW_TRACKING_URI=file:./mlruns \
+	  $(PYTHON) -m src.pipeline.train_pipeline --config configs/examples/iris.yaml
+
+package: ## 📦 Bundle artifacts/ for a release: make package TAG=model-YYYYMMDD
+	PYTHONPATH=$(PYTHONPATH) $(PYTHON) scripts/package_model.py --tag $(TAG)
+
+drift: ## 📉 Drift report: make drift CURRENT=logs/predictions.jsonl
+	PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m src.pipeline.drift --current $(CURRENT)
 
 # ── API ───────────────────────────────────────────────────────────────────────
 
@@ -55,6 +65,8 @@ serve: ## 🌐 Start FastAPI dev server on http://localhost:8000
 	  $(UVICORN) backend.app:app \
 	  --host 127.0.0.1 --port 8000 --reload
 
+dashboard: ## 📊 Start the Streamlit dashboard on :8501 (API_URL defaults to :8000)
+	PYTHONPATH=$(PYTHONPATH) $(VENV_BIN)/streamlit run dashboard/Home.py
 # ── Testing ───────────────────────────────────────────────────────────────────
 
 test: ## ✅ Run all tests with coverage
@@ -73,7 +85,7 @@ test-api: ## ✅ Run only API tests
 # ── Code Quality ──────────────────────────────────────────────────────────────
 
 lint: ## 🔍 Run flake8 linter
-	$(PYTHON) -m flake8 src/ backend/ tests/ \
+	$(PYTHON) -m flake8 src/ backend/ tests/ scripts/ dashboard/ \
 	  --max-line-length=120 --exclude=venv,__pycache__
 
 format: ## 🎨 Auto-format code with black + isort
@@ -107,7 +119,7 @@ docker-build: ## 🐳 Build the container image
 docker-run: ## 🐳 Run the image locally on :8000
 	docker run --rm -p 8000:8000 mlops-pipeline:local
 
-up: ## 🐳 Start the API (+ MLflow UI on :5000) via compose
+up: ## 🐳 Start api :8000, dashboard :8501, MLflow :5000 via compose
 	docker compose up --build
 
 down: ## 🐳 Stop the compose stack
@@ -116,11 +128,12 @@ down: ## 🐳 Stop the compose stack
 train-docker: ## 🐳 Run a training job against the compose MLflow server
 	docker compose --profile train up trainer
 
-smoke: ## 🔬 Hit every endpoint against a running API on :8000
+smoke: ## 🔬 Hit every endpoint against a running API on :8000, using the model's own example row
 	@curl -fsS localhost:8000/health && echo "" && \
 	 curl -fsS localhost:8000/ready && echo "" && \
-	 curl -fsS -X POST localhost:8000/predict -H 'Content-Type: application/json' \
-	   -d '{"sepal_length":5.1,"sepal_width":3.5,"petal_length":1.4,"petal_width":0.2}' && echo ""
+	 curl -fsS localhost:8000/model | $(PYTHON) -c "import json,sys;print(json.dumps(json.load(sys.stdin)['examples'][0]['features']))" > /tmp/example.json && \
+	 curl -fsS -X POST localhost:8000/predict -H 'Content-Type: application/json' --data @/tmp/example.json && echo "" && \
+	 curl -sS -X POST localhost:8000/explain -H 'Content-Type: application/json' --data @/tmp/example.json && echo ""
 
 promote-status: ## 🏷️  Show registered versions and their aliases
 	PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m src.pipeline.promote --status

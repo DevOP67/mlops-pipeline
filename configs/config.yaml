@@ -1,73 +1,117 @@
 # ==========================================================================
-# Iris Intelligence -- reference configuration.
+# Network intrusion detection on CIC-IDS2017 -- the headline configuration.
 #
-# This file is the only thing you should need to edit to run your own
-# project. Iris is the shipped example, not the subject.
-# See configs/examples/ for a CSV project and a different estimator.
+# Everything dataset-specific lives in this file; the Python is generic. The
+# fast offline example used by the tests is configs/examples/iris.yaml, and
+# configs/examples/custom_csv.yaml shows a third dataset + estimator.
+#
+# Data: the 8 "MachineLearningCVE" CSVs from the Canadian Institute for
+# Cybersecurity (https://www.unb.ca/cic/datasets/ids-2017.html). They are NOT in
+# this repository and never downloaded by CI or the Docker build -- training
+# happens out-of-band and the artifact is published as a GitHub Release asset
+# (see docs/deployment.md and docs/adr/0004-*.md).
 # ==========================================================================
 version: 2
 
 project:
-  name: iris-intelligence
+  name: ids-cicids2017
 
 experiment:
-  name: Iris_Classification
+  name: CICIDS2017_Intrusion_Detection
   tracking_uri: ${MLFLOW_TRACKING_URI:-file:./mlruns}
 
 # --------------------------------------------------------------------------
-# DATA -- swap this block to point at your own data. Nothing else changes.
+# DATA
 # --------------------------------------------------------------------------
 data:
   source:
-    type: sklearn                 # sklearn | csv | parquet
-    dataset: iris                 # type=sklearn: iris|wine|breast_cancer|digits
-    # type=csv/parquet:
-    # path: data/raw/train.csv
-    # options: {sep: ","}
+    type: csv
+    # Point CICIDS_DATA_DIR at the folder holding the 8 CSVs (e.g. a mounted
+    # Google Drive folder in Colab). Globs are sorted, so row order and any
+    # seeded sampling are deterministic.
+    path: ${CICIDS_DATA_DIR:-data/raw/cicids2017}/*.csv
+    options:
+      encoding: latin-1           # the "Web Attack" labels contain byte 0x96
+      low_memory: false
 
-  target: target
-  features: null                  # null = every non-target, non-dropped column
-  drop_columns: []
+  # The original headers have leading spaces and slashes (" Flow Bytes/s").
+  # slug -> flow_bytes_s. These become the JSON field names on POST /predict.
+  # drop_columns and target below are written against the slugged names.
+  normalize_column_names: slug
+  target: label
+  features: null
 
-  # Canonical, API-friendly feature names. These become the JSON field names on
-  # POST /predict, so they are chosen deliberately rather than inherited.
-  # load_iris() ships "sepal length (cm)"; without this map the public API
-  # contract would change and every existing client would break.
-  rename_columns:
-    "sepal length (cm)": sepal_length
-    "sepal width (cm)": sepal_width
-    "petal length (cm)": petal_length
-    "petal width (cm)": petal_width
+  drop_columns:
+    # Constant zero across the whole dataset -- no signal, and they would bloat
+    # the API schema.
+    - bwd_psh_flags
+    - bwd_urg_flags
+    - fwd_avg_bytes_bulk
+    - fwd_avg_packets_bulk
+    - fwd_avg_bulk_rate
+    - bwd_avg_bytes_bulk
+    - bwd_avg_packets_bulk
+    - bwd_avg_bulk_rate
+    # Exact copy of fwd_header_length (a CICFlowMeter export bug).
+    - fwd_header_length_1
 
-  class_labels: null              # null = sklearn target_names, else sorted unique
-  dropna: false
+  # Labels are cleaned at ingestion, so no LabelEncoder is needed: LightGBM's
+  # sklearn API accepts string classes and the API returns them as-is.
+  target_map:
+    "Web Attack \x96 Brute Force": WebAttack
+    "Web Attack \x96 XSS": WebAttack
+    "Web Attack \x96 Sql Injection": WebAttack
+    # Infiltration (36 rows) and Heartbleed (11 rows) are too small to learn or
+    # to evaluate -- a test split holds a handful of each, so their per-class
+    # F1 is noise that dominates f1_macro. Dropped deliberately and documented,
+    # not hidden. Map them to a label instead of null to keep them.
+    Infiltration: null
+    Heartbleed: null
+
+  # Zero-duration flows produce inf in the *_per_s rate columns.
+  replace_inf: true
+  dropna: true
+  # CIC-IDS2017 contains a large number of exact duplicate flows; left in, they
+  # leak between train and test and inflate every metric.
+  drop_duplicates: true
+  class_labels: null
 
   split:
     test_size: 0.2
     random_state: 42
-    stratify: true
+    stratify: true                # rare attacks (Bot, WebAttack) land in both splits
     shuffle: true
+    # Caps each class in the TRAIN split only. BENIGN is ~80% of flows; capping
+    # it keeps training fast without reshaping the test set, so test metrics
+    # still reflect the real, majority-benign traffic mix.
+    train_max_per_class: 250000
 
 # --------------------------------------------------------------------------
-# MODEL -- an ordered sklearn Pipeline. Any allowlisted estimator works.
+# MODEL
 # --------------------------------------------------------------------------
 model:
-  registered_name: IrisClassifier
-  task: classification            # classification | regression
+  registered_name: IntrusionDetector
+  task: classification
   steps:
-    - name: scaler
-      class: sklearn.preprocessing.StandardScaler
-      params: {}
+    # No scaler: tree ensembles are invariant to monotone per-feature scaling,
+    # so a StandardScaler would add serving cost and change nothing.
     - name: classifier
-      class: sklearn.ensemble.RandomForestClassifier
+      class: lightgbm.LGBMClassifier
       params:
-        n_estimators: 100
-        max_depth: 5
+        n_estimators: 300
+        learning_rate: 0.1
+        num_leaves: 63
+        max_depth: -1
+        # Reweights classes inversely to frequency, pushing recall on rare
+        # attacks at some cost in precision. Remove to favour precision.
+        class_weight: balanced
         random_state: 42
+        n_jobs: -1
+        verbose: -1
 
 # --------------------------------------------------------------------------
-# EVALUATION -- every recorded run so far scored accuracy 1.0, which carries
-# no signal. Multiple metrics make the numbers mean something.
+# EVALUATION -- accuracy is near-meaningless at ~80% BENIGN (always guessing
+# BENIGN scores ~0.8). The per-class report is where the real story is.
 # --------------------------------------------------------------------------
 evaluation:
   primary_metric: f1_macro
@@ -76,13 +120,10 @@ evaluation:
     - precision_macro
     - recall_macro
     - f1_macro
-    - roc_auc_ovr                 # auto-skipped if the estimator has no predict_proba
+    - roc_auc_ovr
   confusion_matrix: true
   per_class_report: true
 
-# --------------------------------------------------------------------------
-# REGISTRY -- aliases, not stages (stages are removed in MLflow 3).
-# --------------------------------------------------------------------------
 registry:
   enabled: true
   staging_alias: staging
@@ -92,6 +133,8 @@ registry:
     to_alias: staging
     gate:
       metric: f1_macro
+      # Provisional floor, not a measured result. Revisit after the first full
+      # training run is recorded in MLflow.
       min_value: 0.85
       must_beat_alias: production
       tolerance: 0.0
@@ -103,26 +146,50 @@ artifacts:
   metrics_path: artifacts/metrics.json
 
 # --------------------------------------------------------------------------
-# SERVING -- drives the auto-generated request/response schema.
+# SERVING
 # --------------------------------------------------------------------------
 serving:
   input:
-    bounds_from: train            # train | none
-    bounds_slack: 0.5             # widen observed [min,max] by 50% of the range
-    reject_out_of_bounds: true    # outside widened bounds -> 422
-    flag_out_of_distribution: true  # outside raw train range -> 200 + warning
+    bounds_from: train
+    bounds_slack: 0.5
+    # NOT rejecting: network features are heavy-tailed, and attacks are by
+    # definition unusual traffic. Refusing to score an extreme flow would blind
+    # the detector exactly when it matters. Out-of-range values are served and
+    # flagged instead -- that flag is also a drift signal.
+    reject_out_of_bounds: false
+    flag_out_of_distribution: true
     accept_slug_aliases: true
     max_batch_size: 500
   output:
     include_probabilities: true
     probability_precision: 6
+  explain:
+    top_k: 5                      # features returned by POST /explain
+  # Real held-out rows stored in metadata.json, one per class. They feed the
+  # dashboard's "load example" buttons and the CI smoke test.
+  examples_per_class: 1
 
 # --------------------------------------------------------------------------
-# SECURITY -- gate for dotted-path estimator imports.
-# retrain.yml can set model params from workflow inputs, so config values are
-# semi-untrusted. The prefix check runs BEFORE import, because importing a
-# module executes its top-level code.
+# EXPLAINABILITY -- exact TreeSHAP computed natively by LightGBM; no `shap`
+# package in the serving image. Values are in raw-score (log-odds) space.
 # --------------------------------------------------------------------------
+explainability:
+  enabled: true
+  global_sample_size: 2000        # test rows used for global mean |SHAP|
+
+# --------------------------------------------------------------------------
+# MONITORING -- training writes a reference sample; `mlops-drift` compares live
+# traffic (the API's PREDICTION_LOG_PATH JSONL, or any CSV/parquet export)
+# against it with Evidently and exits 1 when too many features drifted.
+# --------------------------------------------------------------------------
+monitoring:
+  reference_sample_size: 5000
+  drift:
+    reference_path: artifacts/reference.parquet
+    # Share of feature columns allowed to drift before the check fails.
+    # Provisional; tune against real traffic.
+    max_drift_share: 0.3
+
 security:
   allowed_module_prefixes:
     - "sklearn."
@@ -134,4 +201,4 @@ security:
 
 logging:
   level: INFO
-  format: text                    # text | json
+  format: text

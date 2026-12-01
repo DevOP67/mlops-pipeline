@@ -8,6 +8,8 @@ Load failure is logged, not raised. Crashing on startup would make a 503 respons
 impossible and would break ``TestClient(app)`` on a clean checkout.
 """
 
+import html
+import json
 import os
 import time
 import uuid
@@ -16,6 +18,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
+from backend.routes import explain as explain_routes
 from backend.routes import health as health_routes
 from backend.routes import predict as predict_routes
 from backend.schema_builder import build_request_model, example_payload
@@ -57,6 +60,12 @@ def _install_model(app: FastAPI) -> None:
         metadata = ModelMetadata.from_estimator(loaded.model, model_name="model")
         confidence = "estimator"
 
+    # The model's own serving policy wins over the global config: whichever
+    # config happens to be configs/config.yaml must not decide how a model
+    # trained from a different config is validated.
+    if metadata.serving:
+        app.state.serving_cfg = metadata.serving
+
     app.state.loaded = loaded
     app.state.metadata = metadata
     app.state.load_error = None
@@ -79,7 +88,7 @@ async def lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     app = FastAPI(
-        title="Iris Intelligence API",
+        title="MLOps Inference API",
         description=(
             "Config-driven inference API. The request schema is generated at "
             "startup from the trained model's metadata, so swapping the dataset "
@@ -119,11 +128,12 @@ def create_app() -> FastAPI:
 
     app.include_router(health_routes.router)
     app.include_router(predict_routes.router)
+    app.include_router(explain_routes.router)
 
     @app.get("/")
     def root() -> dict:
         # Payload kept verbatim: tests and existing clients assert on it.
-        return {"message": "Iris Intelligence API is running"}
+        return {"message": "MLOps Inference API is running"}
 
     @app.get("/ui", response_class=HTMLResponse)
     def ui() -> str:
@@ -142,38 +152,63 @@ def _render_ui(app: FastAPI) -> str:
     meta = getattr(app.state, "metadata", None)
     if meta is None:
         return (
-            "<!doctype html><title>Iris Intelligence</title>"
-            "<h1>Iris Intelligence</h1><p>No model is loaded.</p>"
+            "<!doctype html><title>MLOps Inference</title>"
+            "<h1>MLOps Inference</h1><p>No model is loaded.</p>"
             "<p>Run <code>python -m src.pipeline.train_pipeline</code>, then reload.</p>"
         )
 
     example = getattr(app.state, "example", {})
     inputs = "\n".join(
-        f"<label>{f.name}"
-        f'<input name="{f.name}" type="number" step="any" value="{example.get(f.name, 0)}" required></label>'
+        f"<label><span>{html.escape(f.name)}</span>"
+        f'<input name="{html.escape(f.name)}" type="number" step="any" '
+        f'value="{example.get(f.name, 0)}" required></label>'
         for f in meta.features
     )
-    fields = ",".join(f'"{f.name}":Number(fd.get("{f.name}"))' for f in meta.features)
+    buttons = "".join(
+        f'<button type="button" class="ex" data-i="{i}">{html.escape(str(e.get("label")))}</button>'
+        for i, e in enumerate(meta.examples)
+    )
+    # JSON inside <script>: escape "</" so a value can never close the tag.
+    examples_json = json.dumps([e.get("features", {}) for e in meta.examples]).replace("</", "<\\/")
+    names_json = json.dumps(meta.feature_names).replace("</", "<\\/")
+    title = html.escape(meta.model_name)
     return f"""<!doctype html>
-<title>Iris Intelligence</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
 <style>
- body{{font:15px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem}}
- label{{display:block;margin:.6rem 0}} input{{width:100%;padding:.4rem;margin-top:.2rem}}
- button{{margin-top:1rem;padding:.5rem 1rem}} pre{{background:#f4f4f5;padding:1rem;overflow-x:auto}}
+ body{{font:15px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}}
+ .grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(14rem,1fr));gap:.4rem .8rem}}
+ label{{display:flex;flex-direction:column;font-size:.8rem}} label span{{overflow-wrap:anywhere}}
+ input{{padding:.3rem}} textarea{{width:100%;min-height:5rem;font:12px monospace}}
+ button{{margin:.3rem .3rem 0 0;padding:.45rem .9rem;cursor:pointer}}
+ pre{{background:#f4f4f5;padding:1rem;overflow-x:auto}} .muted{{color:#666;font-size:.85rem}}
 </style>
-<h1>{meta.model_name}</h1>
-<p>Task: {meta.task} &middot; <a href="/docs">API docs</a> &middot; <a href="/model">model info</a></p>
-<form id="f">{inputs}<button>Predict</button></form>
+<h1>{title}</h1>
+<p class="muted">Task: {html.escape(meta.task)} &middot; {len(meta.features)} features &middot;
+ <a href="/docs">API docs</a> &middot; <a href="/model">model info</a>.
+ Minimal built-in form; the Streamlit dashboard is the full analyst view.</p>
+<p>{('Load a held-out example: ' + buttons) if buttons else ''}</p>
+<details><summary>Paste a JSON object of feature values</summary>
+ <textarea id="paste" placeholder='{{"feature_name": 1.0, ...}}'></textarea>
+ <button type="button" id="fill">Fill form</button></details>
+<form id="f"><div class="grid">{inputs}</div>
+ <button data-ep="/predict">Predict</button><button data-ep="/explain">Predict + explain</button></form>
 <pre id="out">Submit the form to get a prediction.</pre>
 <script>
-document.getElementById('f').onsubmit = async (e) => {{
+const EXAMPLES = {examples_json}, NAMES = {names_json}, form = document.getElementById('f');
+const fill = (obj) => NAMES.forEach(n => {{ if (n in obj) form.elements[n].value = obj[n]; }});
+document.querySelectorAll('.ex').forEach(b => b.onclick = () => fill(EXAMPLES[b.dataset.i]));
+document.getElementById('fill').onclick = () => {{
+  try {{ fill(JSON.parse(document.getElementById('paste').value)); }}
+  catch (err) {{ document.getElementById('out').textContent = 'Invalid JSON: ' + err; }}
+}};
+form.onsubmit = async (e) => {{
   e.preventDefault();
-  const fd = new FormData(e.target);
-  const res = await fetch('/predict', {{
-    method:'POST', headers:{{'Content-Type':'application/json'}},
-    body: JSON.stringify({{{fields}}})
+  const body = Object.fromEntries(NAMES.map(n => [n, Number(form.elements[n].value)]));
+  const res = await fetch(e.submitter.dataset.ep, {{
+    method:'POST', headers:{{'Content-Type':'application/json'}}, body: JSON.stringify(body)
   }});
-  document.getElementById('out').textContent = JSON.stringify(await res.json(), null, 2);
+  document.getElementById('out').textContent = 'HTTP ' + res.status + '\\n' + JSON.stringify(await res.json(), null, 2);
 }};
 </script>"""
 

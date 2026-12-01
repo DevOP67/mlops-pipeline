@@ -113,6 +113,25 @@ def validate(cfg: dict) -> None:
         for field_name in ("name", "class"):
             if field_name not in step:
                 raise ConfigError(f"model.steps[{i}] missing {field_name!r}")
+    _validate_data(cfg["data"])
+
+
+def _validate_data(data: dict) -> None:
+    mode = data.get("normalize_column_names")
+    if mode not in (None, False, "strip", "slug"):
+        raise ConfigError(f"data.normalize_column_names must be 'strip', 'slug' or null, got {mode!r}")
+
+    target_map = data.get("target_map")
+    if target_map is not None and not isinstance(target_map, dict):
+        raise ConfigError("data.target_map must be a mapping of {raw_label: new_label | null}")
+
+    path = (data.get("source") or {}).get("path")
+    if path is not None and not isinstance(path, (str, list)):
+        raise ConfigError("data.source.path must be a path, a glob, or a list of them")
+
+    cap = (data.get("split") or {}).get("train_max_per_class")
+    if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0):
+        raise ConfigError(f"data.split.train_max_per_class must be a positive integer, got {cap!r}")
 
 
 class Config:

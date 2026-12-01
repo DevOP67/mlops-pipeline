@@ -20,11 +20,12 @@ os.environ.setdefault("MLFLOW_TRACKING_URI", "file:./mlruns")
 
 @pytest.fixture(scope="module")
 def config():
-    """Load the real project config."""
+    """Load the fast offline example config (the headline IDS config needs data CI never has)."""
     import yaml
 
-    config_path = os.path.join(os.path.dirname(__file__), "..", "configs", "config.yaml")
-    with open(config_path, "r") as f:
+    from tests.conftest import FIXTURE_CONFIG
+
+    with open(FIXTURE_CONFIG, "r") as f:
         return yaml.safe_load(f)
 
 
@@ -221,12 +222,13 @@ class TestEvaluator:
 
 
 class TestFullPipeline:
-    def test_pipeline_runs_end_to_end(self):
+    def test_pipeline_runs_end_to_end(self, tmp_path):
         """Run the complete pipeline using file-based MLflow."""
-        import mlflow
-
         from src.pipeline.train_pipeline import run_pipeline
+        from tests.conftest import FIXTURE_CONFIG
 
-        mlflow.set_tracking_uri("file:./mlruns")
-        # Should complete without exceptions
-        run_pipeline()
+        result = run_pipeline(
+            config_path=str(FIXTURE_CONFIG), model_path=str(tmp_path / "models" / "model.pkl"), register=False
+        )
+        assert (tmp_path / "models" / "model.pkl").exists()
+        assert result.evaluation.primary_metric == "f1_macro"
